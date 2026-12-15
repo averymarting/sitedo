@@ -92,16 +92,17 @@ WM_DEFAULT_HEIGHT_PERCENT = 18.0  # manual left/right/both: box height, % of ima
 
 # auto mode: images are measured as if they were WM_NORM_WIDTH px wide
 WM_NORM_WIDTH = 1000
-WM_PATCH_W = 560          # corner search area (in those units) - wide enough for the whole logo
-WM_PATCH_H = 300          # ...and tall enough for the tagline above the big text
+WM_PATCH_W = 380          # TOP strip only (in 1000-px-wide units): how far in from the corner we look
+WM_PATCH_H = 110          # TOP strip only: how far down from the very top we look (not the whole image)
 WM_MIN_IMAGES = 8         # images needed before auto mode trusts what it learned
-WM_MIN_HITS = 0.35        # share of the learned logo outline an image must contain
+WM_MIN_HITS = 0.50        # share of the learned logo outline an image must contain
 WM_SHIFT = 6              # logo may sit a few px off between images: search +-6 px
 WM_SHIFT_STEP = 2
-WM_FORCE_SHARE = 0.30     # logo found in >=30% of a gallery -> blur that corner in ALL images
+WM_FORCE_SHARE = 0.40     # corner counts as 'logo present' if found in >=40% of a gallery's images
 WM_FORCE_MIN_IMAGES = 4   # need at least this many images before forcing
 WM_MASK_PAD = 6           # small padding around the logo shape (keeps blur off the photo)
-WM_MAX_GAP = 60           # only keep logo parts within this many px (vertically) of the main logo text
+WM_MAX_GAP = 30           # only keep logo parts within this many px (vertically) of the main logo text
+WM_MIN_RECUR = 0.45       # an outline pixel must appear in >=45% of images to count as logo
 WM_CORE_MIN_DELTA = 0.15  # outline pixels must recur clearly more than chance
 WM_FSR_MAX_PIXELS = 60000 # bigger areas use the faster (lower quality) fill
 WM_DEBUG_DIR = Path("wm_debug")
@@ -576,19 +577,29 @@ class WatermarkTool:
         for c in CORNERS:
             avg = self.edge_sum[c] / self.n
             base = float(avg.mean())
-            # outline pixels must recur far more often than chance would explain
             thr = base + max(WM_CORE_MIN_DELTA, 3.5 * math.sqrt(base * (1 - base) / self.n))
-            core = avg > thr
+            # a real logo repeats in (almost) every image; photo content does not
+            core = (avg > thr) & (avg >= WM_MIN_RECUR)
 
-            # join letters into word blobs, drop specks
+            # drop long straight lines (picture border / frame) - never part of a logo
+            colf = (core.mean(axis=0) > 0.6).astype(np.uint8).reshape(1, -1)
+            rowf = (core.mean(axis=1) > 0.6).astype(np.uint8).reshape(-1, 1)
+            colf = cv2.dilate(colf, np.ones((1, 5), np.uint8)).ravel() > 0
+            rowf = cv2.dilate(rowf, np.ones((5, 1), np.uint8)).ravel() > 0
+            core[:, colf] = False
+            core[rowf, :] = False
+
+            # join letters into word blobs, drop specks and thin lines
             closed = cv2.morphologyEx(core.astype(np.uint8), cv2.MORPH_CLOSE, _ellipse(11))
             count, labels, stats, _ = cv2.connectedComponentsWithStats(closed)
-            comps = [i for i in range(1, count) if stats[i, cv2.CC_STAT_AREA] >= 100]
+            comps = [i for i in range(1, count)
+                     if stats[i, cv2.CC_STAT_AREA] >= 100
+                     and stats[i, cv2.CC_STAT_WIDTH] >= 12
+                     and stats[i, cv2.CC_STAT_HEIGHT] <= 3 * stats[i, cv2.CC_STAT_WIDTH]]
             if not comps:
                 continue
 
-            # keep only parts close (vertically) to the main logo text, so stray
-            # photo content far from the logo never ends up in the mask
+            # keep only parts close (vertically) to the main logo text
             main = max(comps, key=lambda i: stats[i, cv2.CC_STAT_AREA])
             my0 = int(stats[main, cv2.CC_STAT_TOP])
             my1 = my0 + int(stats[main, cv2.CC_STAT_HEIGHT])
@@ -602,14 +613,20 @@ class WatermarkTool:
             if int(core.sum()) < 100:
                 continue
 
-            # mask = filled outline (convex hull) of each logo part + a small pad.
-            # NOT one big rectangle, so the blur stays on the logo only.
+            # mask = filled outline of each logo part + a small pad (no big rectangle)
             shape = np.zeros((WM_PATCH_H, WM_PATCH_W), np.uint8)
             for i in keep_ids:
                 pts = cv2.findNonZero((labels == i).astype(np.uint8))
                 cv2.fillConvexPoly(shape, cv2.convexHull(pts), 255)
             shape = cv2.morphologyEx(shape, cv2.MORPH_CLOSE, _ellipse(25))
             mask = cv2.dilate(shape, _ellipse(2 * WM_MASK_PAD + 1))
+
+            # drop any small leftover islands (these would show up as blur "dots")
+            n2, lab2, st2, _ = cv2.connectedComponentsWithStats((mask > 0).astype(np.uint8))
+            if n2 > 2:
+                areas = st2[1:, cv2.CC_STAT_AREA]
+                good = [1 + k for k, ar in enumerate(areas) if ar >= 0.25 * areas.max()]
+                mask = np.isin(lab2, good).astype(np.uint8) * 255
 
             ys, xs = np.nonzero(core)
             self.models[c] = {"core": core, "mask": mask, "ys": ys, "xs": xs}
@@ -656,7 +673,7 @@ class WatermarkTool:
                 f"need {WM_MIN_IMAGES}+ with a repeating logo). Left untouched.")
             return {}
 
-        # pass 1: detect per image
+        # pass 1: look for the logo in the TOP strip of every image
         info = {}
         counts = {c: 0 for c in CORNERS}
         for path in paths:
@@ -669,19 +686,18 @@ class WatermarkTool:
                 counts[c] += 1
             info[path] = (w, h, hit)
 
-        # pass 2: a corner that is clearly present in the gallery is blurred
-        # in EVERY image of it (fixes "sometimes it does not blur")
-        forced = set()
-        if len(info) >= WM_FORCE_MIN_IMAGES:
-            for c in self.models:
-                if counts[c] / len(info) >= WM_FORCE_SHARE:
-                    forced.add(c)
+        # pass 2: a corner is only blurred if the logo is really there in this gallery.
+        # A corner with only a few random hits is ignored (that is what made dots).
+        big = len(info) >= WM_FORCE_MIN_IMAGES
+        confirmed = {c for c in self.models
+                     if big and counts[c] / len(info) >= WM_FORCE_SHARE}
 
         masks = {}
         applied = {c: 0 for c in CORNERS}
         for path, (w, h, hit) in info.items():
             mask = np.zeros((h, w), np.uint8)
-            for corner in (hit | forced):
+            corners = confirmed if big else hit
+            for corner in corners:
                 if corner not in self.models:
                     continue
                 box = _corner_box(w, h, corner)
@@ -695,9 +711,10 @@ class WatermarkTool:
             if mask.any():
                 masks[path] = mask
 
-        log(f"  Watermark auto: detected L {counts['left']} / R {counts['right']} "
-            f"of {len(info)} image(s); blurred L {applied['left']} / R {applied['right']}"
-            f"{' (forced: ' + ', '.join(sorted(forced)) + ')' if forced else ''}; "
+        log(f"  Watermark auto: top strip checked in {len(info)} image(s); "
+            f"logo seen L {counts['left']} / R {counts['right']}; "
+            f"blurred L {applied['left']} / R {applied['right']}"
+            f"{' (confirmed: ' + ', '.join(sorted(confirmed)) + ')' if confirmed else ' (no corner confirmed)'}; "
             f"learned from {self.n} image(s).")
         return masks
 
