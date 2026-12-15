@@ -17,39 +17,20 @@ on:
         description: "Mega.nz folder path to save albums into"
         required: true
         type: string
-      watermark_mode:
-        description: "Top-corner watermark: off = do nothing | auto = detect left/right by itself | left / right / both = fill a fixed box"
+      crop_images:
+        description: "Auto-crop borders from downloaded images"
         required: false
-        default: "off"
-        type: choice
-        options:
-          - "off"
-          - auto
-          - left
-          - right
-          - both
-      wm_method:
-        description: "How to hide the watermark: blur = Gaussian blur on the logo area | fill = repaint it from the surroundings"
+        default: true
+        type: boolean
+      blur_logo:
+        description: "Detect and blur matching logo (logo.png)"
         required: false
-        default: blur
-        type: choice
-        options:
-          - blur
-          - fill
-      wm_blur_strength:
-        description: "Blur strength (Gaussian radius, only for blur). Higher = blurrier. 30 is a good start"
+        default: true
+        type: boolean
+      logo_path:
+        description: "Path to reference logo image or folder in repo"
         required: false
-        default: "30"
-        type: string
-      wm_width_percent:
-        description: "Only for left/right/both: box width, % of image width"
-        required: false
-        default: "32"
-        type: string
-      wm_height_percent:
-        description: "Only for left/right/both: box height, % of image height"
-        required: false
-        default: "18"
+        default: "logo.png"
         type: string
       max_idle_scrolls:
         description: "Stop after this many scrolls with no new albums (per page)"
@@ -96,11 +77,7 @@ jobs:
           python-version: "3.11"
 
       - name: Install Python dependencies
-        run: |
-          pip install -r requirements.txt numpy pillow
-          # the better watermark fill lives in the "contrib" build of OpenCV
-          pip uninstall -y opencv-python opencv-python-headless opencv-contrib-python || true
-          pip install opencv-contrib-python-headless
+        run: pip install -r requirements.txt numpy pillow opencv-python-headless
 
       - name: Install Playwright browsers
         run: playwright install --with-deps chromium
@@ -124,11 +101,9 @@ jobs:
         env:
           PAGE_URL: ${{ inputs.page_url }}
           MEGA_FOLDER_NAME: ${{ inputs.mega_folder_name }}
-          WATERMARK_MODE: ${{ inputs.watermark_mode }}
-          WM_METHOD: ${{ inputs.wm_method }}
-          WM_BLUR: ${{ inputs.wm_blur_strength }}
-          WM_WIDTH_PERCENT: ${{ inputs.wm_width_percent }}
-          WM_HEIGHT_PERCENT: ${{ inputs.wm_height_percent }}
+          CROP_IMAGES: ${{ inputs.crop_images }}
+          BLUR_LOGO: ${{ inputs.blur_logo }}
+          LOGO_PATH: ${{ inputs.logo_path }}
           MAX_IDLE_SCROLLS: ${{ inputs.max_idle_scrolls }}
           MAX_ALBUMS: ${{ inputs.max_albums }}
           SPREADSHEET_ID: ${{ inputs.spreadsheet_id }}
@@ -145,12 +120,10 @@ jobs:
         if: always()
         run: rm -f google_creds.json rclone.conf
 
-      - name: Upload watermark debug pictures (before/after + what it learned)
+      - name: Upload run log as artifact (optional debug aid)
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: run-debug
-          path: |
-            downloaded_images/
-            wm_debug/
+          name: downloaded-images
+          path: downloaded_images/
           if-no-files-found: ignore
