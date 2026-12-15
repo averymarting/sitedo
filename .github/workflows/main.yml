@@ -5,7 +5,7 @@ on:
     inputs:
       page_url:
         description: |
-          One or more page URLs to scrape (.item-post img elements).
+          One or more page URLs to scrape (.item-post galleries).
           Put each URL on its own line, OR separate them with commas.
           Example:
           https://site.com/page1
@@ -14,16 +14,16 @@ on:
         required: true
         type: string
       mega_folder_name:
-        description: "Mega.nz folder path to save images into"
+        description: "Mega.nz folder path to save albums into"
         required: true
         type: string
       max_idle_scrolls:
-        description: "Stop after this many scrolls with no new images (per page)"
+        description: "Stop after this many scrolls with no new albums (per page)"
         required: false
         default: "8"
         type: string
-      max_images:
-        description: "Optional: max total images across ALL urls (leave blank = no limit)"
+      max_albums:
+        description: "Optional: number of whole albums to download (leave blank = all)"
         required: false
         default: ""
         type: string
@@ -62,7 +62,7 @@ jobs:
           python-version: "3.11"
 
       - name: Install Python dependencies
-        run: pip install -r requirements.txt
+        run: pip install -r requirements.txt numpy pillow
 
       - name: Install Playwright browsers
         run: playwright install --with-deps chromium
@@ -87,7 +87,7 @@ jobs:
           PAGE_URL: ${{ inputs.page_url }}
           MEGA_FOLDER_NAME: ${{ inputs.mega_folder_name }}
           MAX_IDLE_SCROLLS: ${{ inputs.max_idle_scrolls }}
-          MAX_IMAGES: ${{ inputs.max_images }}
+          MAX_ALBUMS: ${{ inputs.max_albums }}
           SPREADSHEET_ID: ${{ inputs.spreadsheet_id }}
           SHEET_TAB: ${{ inputs.sheet_tab }}
           DOWNLOAD_CONCURRENCY: ${{ inputs.download_concurrency }}
