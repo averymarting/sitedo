@@ -6,7 +6,7 @@ sitesdo.py
    title from every ".item-post" element.
 2. Opens each gallery and collects the full-size .jpg URLs (data-full-src) from
    "#eb-gallery", plus the tags from ".block-tags".
-3. For each gallery: downloads new images, uploads them to
+3. For each gallery: downloads ALL new images, crops them, uploads them to
    <mega_folder>/<gallery title>/ (via rclone), logs
    File Name | Caption | Folder | Hashtags to a Google Sheet, then records the
    image URLs in urls_already_downloaded.txt at the ROOT of the Mega remote.
@@ -20,7 +20,7 @@ Usage:
     python sitesdo.py --url "https://example.com/page" --folder-name "MyFolder"
 
 Env vars (GitHub Actions): PAGE_URL, MEGA_FOLDER_NAME, MAX_IDLE_SCROLLS,
-MAX_IMAGES, SPREADSHEET_ID, SHEET_TAB, DOWNLOAD_CONCURRENCY, UPLOAD_TRANSFERS,
+MAX_ALBUMS, SPREADSHEET_ID, SHEET_TAB, DOWNLOAD_CONCURRENCY, UPLOAD_TRANSFERS,
 RCLONE_CONFIG_PATH, RCLONE_REMOTE_NAME, GOOGLE_APPLICATION_CREDENTIALS
 """
 
@@ -36,7 +36,9 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from urllib.parse import urljoin, urlparse
 
+import numpy as np
 import requests
+from PIL import Image
 from playwright.sync_api import sync_playwright
 from google.oauth2.service_account import Credentials
 from googleapiclient.discovery import build
@@ -52,6 +54,26 @@ GALLERY_IDLE_SCROLLS = 3
 
 DEFAULT_SPREADSHEET_ID = "1OQns3xUPeTQslsw0FaD-a85DAM0Sc_L6BnaGDMqGPmY"
 SHEET_HEADER = ["File Name", "Caption", "Folder", "Hashtags"]
+
+# ---------------- CROP SETTINGS ----------------
+CROP_BOTTOM = True
+CROP_LEFT = True
+CROP_RIGHT = True
+CROP_TOP = False
+
+TOLERANCE = 18            # general content sensitivity (0-255)
+BOTTOM_TOLERANCE = 30     # stricter for bottom: ignores faint shadows/noise near the bottom
+NOISE_PIXELS = 3          # min content pixels for a row/column to count
+BOTTOM_NOISE_PIXELS = 8   # stricter for bottom rows
+
+PADDING = 10              # padding for left/right/top
+BOTTOM_PADDING = 0        # padding kept at bottom (0 = tightest)
+
+EXTRA_BOTTOM_PERCENT = 4  # EXTRA crop from bottom, as % of image height (after detection)
+EXTRA_BOTTOM_PX = 20      # plus this many extra pixels from the bottom
+
+MIN_SIZE = 50
+# -----------------------------------------------
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -109,9 +131,9 @@ def parse_args():
                    help="Parent Mega folder; one subfolder is made per gallery")
     p.add_argument("--max-idle-scrolls", type=int,
                    default=int(os.environ.get("MAX_IDLE_SCROLLS") or 8))
-    p.add_argument("--max-images", type=int,
-                   default=int(os.environ["MAX_IMAGES"]) if os.environ.get("MAX_IMAGES") else None,
-                   help="Cap on NEW images per run, across all galleries")
+    p.add_argument("--max-albums", type=int,
+                   default=int(os.environ["MAX_ALBUMS"]) if os.environ.get("MAX_ALBUMS") else None,
+                   help="Number of albums to download in full per run (blank = all)")
     p.add_argument("--spreadsheet-id",
                    default=os.environ.get("SPREADSHEET_ID", DEFAULT_SPREADSHEET_ID))
     p.add_argument("--sheet-tab", default=os.environ.get("SHEET_TAB") or None)
@@ -296,6 +318,72 @@ def download_images(urls: list[str], folder: Path, referer: str, concurrency: in
 
 
 # ---------------------------------------------------------------------------
+# Cropping
+# ---------------------------------------------------------------------------
+
+def detect_background(arr):
+    h, w, _ = arr.shape
+    s = max(2, min(h, w) // 50)
+    patches = [
+        arr[h - s:h, 0:s].reshape(-1, 3),
+        arr[h - s:h, w - s:w].reshape(-1, 3),
+    ]
+    return np.median(np.vstack(patches), axis=0)
+
+
+def find_crop_box(img):
+    arr = np.asarray(img.convert("RGB")).astype(np.int16)
+    h, w, _ = arr.shape
+    bg = detect_background(arr)
+    diff = np.abs(arr - bg).max(axis=2)
+
+    content = diff > TOLERANCE
+    content_bottom = diff > BOTTOM_TOLERANCE
+
+    rows = np.where(content.sum(axis=1) >= NOISE_PIXELS)[0]
+    cols = np.where(content.sum(axis=0) >= NOISE_PIXELS)[0]
+    rows_b = np.where(content_bottom.sum(axis=1) >= BOTTOM_NOISE_PIXELS)[0]
+
+    if rows.size == 0 or cols.size == 0:
+        return (0, 0, w, h)
+
+    left = max(cols[0] - PADDING, 0) if CROP_LEFT else 0
+    right = min(cols[-1] + 1 + PADDING, w) if CROP_RIGHT else w
+    top = max(rows[0] - PADDING, 0) if CROP_TOP else 0
+
+    if CROP_BOTTOM:
+        last = rows_b[-1] if rows_b.size else rows[-1]
+        bottom = min(last + 1 + BOTTOM_PADDING, h)
+        extra = int(h * EXTRA_BOTTOM_PERCENT / 100) + EXTRA_BOTTOM_PX
+        bottom -= extra
+    else:
+        bottom = h
+
+    if (right - left) < MIN_SIZE or (bottom - top) < MIN_SIZE:
+        return (0, 0, w, h)
+
+    return (int(left), int(top), int(right), int(bottom))
+
+
+def crop_images(saved: list) -> list:
+    """Crop each file in place. Files that fail are deleted, never uploaded."""
+    cropped_ok = []
+    for path, src in saved:
+        try:
+            with Image.open(path) as img:
+                img.load()
+                cropped = img.crop(find_crop_box(img)).convert("RGB")
+                before = img.size
+            cropped.save(path, format="JPEG", quality=95, subsampling=0)
+            log(f"  cropped {path.name}: {before} -> {cropped.size}")
+            cropped_ok.append((path, src))
+        except Exception as e:
+            log(f"  FAILED to crop {path.name}: {e}")
+            path.unlink(missing_ok=True)
+    return cropped_ok
+
+
+# ---------------------------------------------------------------------------
 # Mega.nz (via rclone)
 # ---------------------------------------------------------------------------
 
@@ -401,7 +489,7 @@ def main():
     done = {l.strip() for l in DEDUP_LOCAL_PATH.read_text().splitlines() if l.strip()}
     log(f"{len(done)} URL(s) already recorded as downloaded.")
 
-    remaining = args.max_images
+    albums_done = 0
     seen_galleries = set()
     folders = {}  # folder name (lowercase) -> gallery URL
     failures = 0
@@ -427,8 +515,8 @@ def main():
                     galleries.append((gallery_url, title))
 
         for i, (gallery_url, listing_title) in enumerate(galleries, 1):
-            if remaining is not None and remaining <= 0:
-                log("Image limit reached. Stopping.")
+            if args.max_albums and albums_done >= args.max_albums:
+                log(f"Album limit of {args.max_albums} reached. Stopping.")
                 break
 
             log(f"=== Gallery {i}/{len(galleries)}: {gallery_url}")
@@ -446,8 +534,6 @@ def main():
             new = [u for u in data["images"] if u not in done]
             log(f"  '{data['title']}': {len(data['images'])} images, {len(new)} new. "
                 f"Tags: {data['hashtags'] or '(none found)'}")
-            if remaining is not None:
-                new = new[:remaining]
             if not new:
                 continue
 
@@ -459,6 +545,7 @@ def main():
             local = DOWNLOAD_DIR / folder
             shutil.rmtree(local, ignore_errors=True)
             saved = download_images(new, local, gallery_url, args.download_concurrency)
+            saved = crop_images(saved)
             if len(saved) < len(new):
                 failures += 1
             if not saved:
@@ -483,13 +570,12 @@ def main():
             shutil.rmtree(local, ignore_errors=True)
 
             total += len(saved)
-            if remaining is not None:
-                remaining -= len(saved)
+            albums_done += 1
             log(f"  Done: {len(saved)} image(s) -> {mega_path}")
 
         browser.close()
 
-    log(f"=== Finished: {total} new image(s), {failures} problem(s) ===")
+    log(f"=== Finished: {albums_done} album(s), {total} new image(s), {failures} problem(s) ===")
     if failures:
         sys.exit(1)
 
