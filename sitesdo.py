@@ -6,7 +6,8 @@ sitesdo.py
    title from every ".item-post" element.
 2. Opens each gallery and collects the full-size .jpg URLs (data-full-src) from
    "#eb-gallery", plus the tags from ".block-tags".
-3. For each gallery: downloads ALL new images, crops them, uploads them to
+3. For each gallery: downloads ALL new images, crops them, (optionally) removes
+   a watermark/logo from the top-left and/or top-right corner, uploads them to
    <mega_folder>/<gallery title>/ (via rclone), logs
    File Name | Caption | Folder | Hashtags to a Google Sheet, then records the
    image URLs in urls_already_downloaded.txt at the ROOT of the Mega remote.
@@ -18,10 +19,12 @@ A gallery URL can also be passed directly instead of a listing page.
 
 Usage:
     python sitesdo.py --url "https://example.com/page" --folder-name "MyFolder"
+    python sitesdo.py --url "..." --folder-name "X" --wm-top-left --wm-top-right
 
 Env vars (GitHub Actions): PAGE_URL, MEGA_FOLDER_NAME, MAX_IDLE_SCROLLS,
 MAX_ALBUMS, SPREADSHEET_ID, SHEET_TAB, DOWNLOAD_CONCURRENCY, UPLOAD_TRANSFERS,
-RCLONE_CONFIG_PATH, RCLONE_REMOTE_NAME, GOOGLE_APPLICATION_CREDENTIALS
+RCLONE_CONFIG_PATH, RCLONE_REMOTE_NAME, GOOGLE_APPLICATION_CREDENTIALS,
+REMOVE_WM_TOP_LEFT, REMOVE_WM_TOP_RIGHT, WM_WIDTH_PERCENT, WM_HEIGHT_PERCENT
 """
 
 import argparse
@@ -36,6 +39,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from urllib.parse import urljoin, urlparse
 
+import cv2
 import numpy as np
 import requests
 from PIL import Image
@@ -75,6 +79,12 @@ EXTRA_BOTTOM_PX = 20      # plus this many extra pixels from the bottom
 MIN_SIZE = 50
 # -----------------------------------------------
 
+# ------------- WATERMARK SETTINGS --------------
+WM_INPAINT_RADIUS = 5     # OpenCV inpaint radius
+WM_DEFAULT_WIDTH_PERCENT = 20.0   # corner box width, % of image width
+WM_DEFAULT_HEIGHT_PERCENT = 10.0  # corner box height, % of image height
+# -----------------------------------------------
+
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
@@ -112,6 +122,18 @@ def log(msg: str):
     print(f"[{ts}] {msg}", flush=True)
 
 
+def env_bool(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    try:
+        return float(raw) if raw else default
+    except ValueError:
+        return default
+
+
 def parse_urls(raw: list[str]) -> list[str]:
     """Split on newlines and commas, drop blanks and duplicates."""
     urls = []
@@ -146,6 +168,20 @@ def parse_args():
     p.add_argument("--rclone-remote",
                    default=os.environ.get("RCLONE_REMOTE_NAME", "mega"))
 
+    # Optional watermark removal (OFF by default)
+    p.add_argument("--wm-top-left", action="store_true",
+                   default=env_bool("REMOVE_WM_TOP_LEFT"),
+                   help="Remove watermark/logo from the top-left corner")
+    p.add_argument("--wm-top-right", action="store_true",
+                   default=env_bool("REMOVE_WM_TOP_RIGHT"),
+                   help="Remove watermark/logo from the top-right corner")
+    p.add_argument("--wm-width-percent", type=float,
+                   default=env_float("WM_WIDTH_PERCENT", WM_DEFAULT_WIDTH_PERCENT),
+                   help="Corner box width as %% of image width")
+    p.add_argument("--wm-height-percent", type=float,
+                   default=env_float("WM_HEIGHT_PERCENT", WM_DEFAULT_HEIGHT_PERCENT),
+                   help="Corner box height as %% of image height")
+
     args = p.parse_args()
     args.urls = parse_urls((args.url or []) + [os.environ.get("PAGE_URL", "")])
     if not args.urls:
@@ -154,6 +190,8 @@ def parse_args():
         sys.exit("ERROR: --folder-name (or MEGA_FOLDER_NAME env var) is required")
     if not os.path.exists(args.rclone_config):
         sys.exit(f"ERROR: rclone config file not found at {args.rclone_config}")
+    if not (0 < args.wm_width_percent <= 100 and 0 < args.wm_height_percent <= 100):
+        sys.exit("ERROR: --wm-width-percent / --wm-height-percent must be between 0 and 100")
     return args
 
 
@@ -221,8 +259,8 @@ def find_galleries(page, url: str, max_idle: int) -> list[tuple[str, str]]:
     items = scroll_collect(page, ITEM_SELECTOR, LISTING_JS, lambda i: i.get("href"), max_idle)
     galleries = []
     for item in items:
-        href = item["href"].strip()
-        if href.startswith(("#", "javascript:")):
+        href = (item.get("href") or "").strip()
+        if not href or href.startswith(("#", "javascript:")):
             continue
         galleries.append((urljoin(page.url, href), item.get("title") or ""))
     return galleries
@@ -365,8 +403,32 @@ def find_crop_box(img):
     return (int(left), int(top), int(right), int(bottom))
 
 
-def crop_images(saved: list) -> list:
-    """Crop each file in place. Files that fail are deleted, never uploaded."""
+# ---------------------------------------------------------------------------
+# Optional watermark removal (top-left / top-right corners)
+# ---------------------------------------------------------------------------
+
+def remove_corner_watermarks(img, left: bool, right: bool, w_pct: float, h_pct: float):
+    """Inpaint a box in the top-left and/or top-right corner of the image."""
+    arr = np.array(img.convert("RGB"))
+    h, w = arr.shape[:2]
+    bw = max(1, int(w * w_pct / 100))
+    bh = max(1, int(h * h_pct / 100))
+    mask = np.zeros((h, w), np.uint8)
+    if left:
+        mask[0:bh, 0:bw] = 255
+    if right:
+        mask[0:bh, w - bw:w] = 255
+    if not mask.any():
+        return img
+    return Image.fromarray(cv2.inpaint(arr, mask, WM_INPAINT_RADIUS, cv2.INPAINT_TELEA))
+
+
+def crop_images(saved: list, wm: dict | None = None) -> list:
+    """Crop each file in place (then optionally remove corner watermarks).
+
+    Files that fail are deleted, never uploaded.
+    """
+    use_wm = bool(wm and (wm["left"] or wm["right"]))
     cropped_ok = []
     for path, src in saved:
         try:
@@ -374,8 +436,11 @@ def crop_images(saved: list) -> list:
                 img.load()
                 cropped = img.crop(find_crop_box(img)).convert("RGB")
                 before = img.size
+            if use_wm:
+                cropped = remove_corner_watermarks(cropped, **wm)
             cropped.save(path, format="JPEG", quality=95, subsampling=0)
-            log(f"  cropped {path.name}: {before} -> {cropped.size}")
+            log(f"  cropped{' + watermark removed' if use_wm else ''} "
+                f"{path.name}: {before} -> {cropped.size}")
             cropped_ok.append((path, src))
         except Exception as e:
             log(f"  FAILED to crop {path.name}: {e}")
@@ -480,6 +545,14 @@ def main():
     root = f"{args.rclone_remote}:"
     parent = args.folder_name.strip("/")
 
+    wm = {"left": args.wm_top_left, "right": args.wm_top_right,
+          "w_pct": args.wm_width_percent, "h_pct": args.wm_height_percent}
+    if wm["left"] or wm["right"]:
+        log(f"Watermark removal ON: top-left={wm['left']}, top-right={wm['right']}, "
+            f"box={wm['w_pct']}% x {wm['h_pct']}%")
+    else:
+        log("Watermark removal OFF.")
+
     # Set up the sheet first, so bad credentials fail before any scraping
     sheet = None
     if args.spreadsheet_id:
@@ -545,7 +618,7 @@ def main():
             local = DOWNLOAD_DIR / folder
             shutil.rmtree(local, ignore_errors=True)
             saved = download_images(new, local, gallery_url, args.download_concurrency)
-            saved = crop_images(saved)
+            saved = crop_images(saved, wm)
             if len(saved) < len(new):
                 failures += 1
             if not saved:
