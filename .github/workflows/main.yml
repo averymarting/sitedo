@@ -17,27 +17,6 @@ on:
         description: "Mega.nz folder path to save albums into"
         required: true
         type: string
-      watermark_mode:
-        description: "Top-corner watermark: off = do nothing | auto = detect left/right by itself | left / right / both = fill a fixed box"
-        required: false
-        default: "off"
-        type: choice
-        options:
-          - "off"
-          - auto
-          - left
-          - right
-          - both
-      wm_width_percent:
-        description: "Only for left/right/both: box width, % of image width"
-        required: false
-        default: "32"
-        type: string
-      wm_height_percent:
-        description: "Only for left/right/both: box height, % of image height"
-        required: false
-        default: "18"
-        type: string
       max_idle_scrolls:
         description: "Stop after this many scrolls with no new albums (per page)"
         required: false
@@ -77,65 +56,56 @@ jobs:
       - name: Checkout repo
         uses: actions/checkout@v4
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
+name: Set up Python
+uses: actions/setup-python@v5
+with:
+  python-version: "3.11"
 
-      - name: Install Python dependencies
-        run: |
-          pip install -r requirements.txt numpy pillow
-          # the better watermark fill lives in the "contrib" build of OpenCV
-          pip uninstall -y opencv-python opencv-python-headless opencv-contrib-python || true
-          pip install opencv-contrib-python-headless
+name: Install Python dependencies
+run: pip install -r requirements.txt numpy pillow
 
-      - name: Install Playwright browsers
-        run: playwright install --with-deps chromium
+name: Install Playwright browsers
+run: playwright install --with-deps chromium
 
-      - name: Install rclone
-        run: |
-          curl https://rclone.org/install.sh | sudo bash
-          rclone version
+name: Install rclone
+run: |
+  curl https://rclone.org/install.sh | sudo bash
+  rclone version
 
-      - name: Write rclone config file
-        env:
-          RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
-        run: printf '%s' "$RCLONE_CONF" > rclone.conf
+name: Write rclone config file
+env:
+  RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
+run: printf '%s' "$RCLONE_CONF" > rclone.conf
 
-      - name: Write Google credentials file
-        env:
-          GOOGLE_CREDENTIALS_JSON: ${{ secrets.GOOGLE_CREDENTIALS_JSON }}
-        run: printf '%s' "$GOOGLE_CREDENTIALS_JSON" > google_creds.json
+name: Write Google credentials file
+env:
+  GOOGLE_CREDENTIALS_JSON: ${{ secrets.GOOGLE_CREDENTIALS_JSON }}
+run: printf '%s' "$GOOGLE_CREDENTIALS_JSON" > google_creds.json
 
-      - name: Run scraper + Mega uploader
-        env:
-          PAGE_URL: ${{ inputs.page_url }}
-          MEGA_FOLDER_NAME: ${{ inputs.mega_folder_name }}
-          WATERMARK_MODE: ${{ inputs.watermark_mode }}
-          WM_WIDTH_PERCENT: ${{ inputs.wm_width_percent }}
-          WM_HEIGHT_PERCENT: ${{ inputs.wm_height_percent }}
-          MAX_IDLE_SCROLLS: ${{ inputs.max_idle_scrolls }}
-          MAX_ALBUMS: ${{ inputs.max_albums }}
-          SPREADSHEET_ID: ${{ inputs.spreadsheet_id }}
-          SHEET_TAB: ${{ inputs.sheet_tab }}
-          DOWNLOAD_CONCURRENCY: ${{ inputs.download_concurrency }}
-          UPLOAD_TRANSFERS: ${{ inputs.upload_transfers }}
-          RCLONE_CONFIG_PATH: rclone.conf
-          RCLONE_REMOTE_NAME: mega
-          GOOGLE_APPLICATION_CREDENTIALS: google_creds.json
-          PYTHONUNBUFFERED: "1"
-        run: python -u sitesdo.py
+name: Run scraper + Mega uploader
+env:
+  PAGE_URL: ${{ inputs.page_url }}
+  MEGA_FOLDER_NAME: ${{ inputs.mega_folder_name }}
+  MAX_IDLE_SCROLLS: ${{ inputs.max_idle_scrolls }}
+  MAX_ALBUMS: ${{ inputs.max_albums }}
+  SPREADSHEET_ID: ${{ inputs.spreadsheet_id }}
+  SHEET_TAB: ${{ inputs.sheet_tab }}
+  DOWNLOAD_CONCURRENCY: ${{ inputs.download_concurrency }}
+  UPLOAD_TRANSFERS: ${{ inputs.upload_transfers }}
+  RCLONE_CONFIG_PATH: rclone.conf
+  RCLONE_REMOTE_NAME: mega
+  GOOGLE_APPLICATION_CREDENTIALS: google_creds.json
+  PYTHONUNBUFFERED: "1"
+run: python -u sitesdo.py
 
-      - name: Clean up credentials files
-        if: always()
-        run: rm -f google_creds.json rclone.conf
+name: Clean up credentials files
+if: always()
+run: rm -f google_creds.json rclone.conf
 
-      - name: Upload watermark debug pictures (before/after + what it learned)
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: run-debug
-          path: |
-            downloaded_images/
-            wm_debug/
-          if-no-files-found: ignore
+name: Upload run log as artifact (optional debug aid)
+if: always()
+uses: actions/upload-artifact@v4
+with:
+  name: downloaded-images
+  path: downloaded_images/
+  if-no-files-found: ignore
