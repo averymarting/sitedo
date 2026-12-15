@@ -21,11 +21,12 @@ Usage:
     python sitesdo.py --url "https://example.com/page" --folder-name "MyFolder"
     python sitesdo.py --url "..." --folder-name "X" --watermark auto
     (--watermark: off | auto | left | right | both)
+    (--wm-method: blur (default) | fill ; --wm-blur 30 = blur strength)
 
 Env vars (GitHub Actions): PAGE_URL, MEGA_FOLDER_NAME, MAX_IDLE_SCROLLS,
 MAX_ALBUMS, SPREADSHEET_ID, SHEET_TAB, DOWNLOAD_CONCURRENCY, UPLOAD_TRANSFERS,
 RCLONE_CONFIG_PATH, RCLONE_REMOTE_NAME, GOOGLE_APPLICATION_CREDENTIALS,
-WATERMARK_MODE, WM_WIDTH_PERCENT, WM_HEIGHT_PERCENT
+WATERMARK_MODE, WM_METHOD, WM_BLUR, WM_WIDTH_PERCENT, WM_HEIGHT_PERCENT
 """
 
 import argparse
@@ -44,7 +45,7 @@ from urllib.parse import urljoin, urlparse
 import cv2
 import numpy as np
 import requests
-from PIL import Image
+from PIL import Image, ImageFilter
 from playwright.sync_api import sync_playwright
 from google.oauth2.service_account import Credentials
 from googleapiclient.discovery import build
@@ -83,6 +84,9 @@ MIN_SIZE = 50
 
 # ------------- WATERMARK SETTINGS --------------
 WM_MODES = ("off", "auto", "left", "right", "both")
+WM_METHODS = ("blur", "fill")
+WM_DEFAULT_METHOD = "blur"        # blur = Gaussian blur on the logo area | fill = repaint it
+WM_DEFAULT_BLUR = 30.0            # Gaussian blur radius (same meaning as PIL GaussianBlur)
 WM_DEFAULT_WIDTH_PERCENT = 32.0   # manual left/right/both: box width, % of image width
 WM_DEFAULT_HEIGHT_PERCENT = 18.0  # manual left/right/both: box height, % of image height
 
@@ -181,6 +185,12 @@ def parse_args():
     p.add_argument("--watermark", choices=WM_MODES,
                    default=(os.environ.get("WATERMARK_MODE") or "off").strip().lower(),
                    help="off | auto (detect corner automatically) | left | right | both")
+    p.add_argument("--wm-method", choices=WM_METHODS,
+                   default=(os.environ.get("WM_METHOD") or WM_DEFAULT_METHOD).strip().lower(),
+                   help="blur = blur the logo area | fill = repaint it from its surroundings")
+    p.add_argument("--wm-blur", type=float,
+                   default=env_float("WM_BLUR", WM_DEFAULT_BLUR),
+                   help="blur strength (Gaussian radius) when --wm-method blur")
     p.add_argument("--wm-width-percent", type=float,
                    default=env_float("WM_WIDTH_PERCENT", WM_DEFAULT_WIDTH_PERCENT),
                    help="left/right/both only: box width as %% of image width")
@@ -196,6 +206,10 @@ def parse_args():
         sys.exit("ERROR: --folder-name (or MEGA_FOLDER_NAME env var) is required")
     if not os.path.exists(args.rclone_config):
         sys.exit(f"ERROR: rclone config file not found at {args.rclone_config}")
+    if args.wm_method not in WM_METHODS:
+        sys.exit(f"ERROR: --wm-method must be one of {', '.join(WM_METHODS)}")
+    if args.wm_blur <= 0:
+        sys.exit("ERROR: --wm-blur must be greater than 0")
     if args.watermark not in WM_MODES:
         sys.exit(f"ERROR: --watermark must be one of {', '.join(WM_MODES)}")
     if not (0 < args.wm_width_percent <= 100 and 0 < args.wm_height_percent <= 100):
@@ -494,11 +508,37 @@ def inpaint_with_mask(rgb: np.ndarray, mask: np.ndarray) -> np.ndarray:
     return out
 
 
+def blur_with_mask(rgb: np.ndarray, mask: np.ndarray, radius: float) -> np.ndarray:
+    """Gaussian-blur ONLY the masked area (nothing is filled or repainted)."""
+    h, w = mask.shape
+    ys, xs = np.nonzero(mask)
+    if ys.size == 0:
+        return rgb
+    pad = int(radius * 3) + 8  # context so the blur is smooth right up to the mask edge
+    y0, y1 = max(0, ys.min() - pad), min(h, ys.max() + 1 + pad)
+    x0, x1 = max(0, xs.min() - pad), min(w, xs.max() + 1 + pad)
+    roi = np.ascontiguousarray(rgb[y0:y1, x0:x1])
+    blurred = np.array(Image.fromarray(roi).filter(ImageFilter.GaussianBlur(radius)))
+
+    m = ((mask[y0:y1, x0:x1] > 0).astype(np.uint8)) * 255
+    m = cv2.dilate(m, _K3)
+    soft = cv2.GaussianBlur(m.astype(np.float32) / 255.0, (0, 0), 2.0)  # soft edge
+    soft = np.clip(soft * 1.2, 0, 1)[..., None]
+    mixed = blurred.astype(np.float32) * soft + roi.astype(np.float32) * (1 - soft)
+
+    out = rgb.copy()
+    out[y0:y1, x0:x1] = np.clip(mixed + 0.5, 0, 255).astype(np.uint8)
+    return out
+
+
 class WatermarkTool:
     """Builds a removal mask for each image (auto-detected or fixed box) and applies it."""
 
-    def __init__(self, mode: str, w_pct: float, h_pct: float):
+    def __init__(self, mode: str, w_pct: float, h_pct: float,
+                 method: str = WM_DEFAULT_METHOD, blur: float = WM_DEFAULT_BLUR):
         self.mode = mode
+        self.method = method
+        self.blur = blur
         self.w_pct = w_pct
         self.h_pct = h_pct
         self.enabled = mode != "off"
@@ -632,7 +672,10 @@ class WatermarkTool:
 
     def clean(self, name: str, img, mask):
         before = np.array(img.convert("RGB"))
-        after = inpaint_with_mask(before, mask)
+        if self.method == "blur":
+            after = blur_with_mask(before, mask, self.blur)
+        else:
+            after = inpaint_with_mask(before, mask)
         self._save_sample(name, before, after, mask)
         return Image.fromarray(after)
 
@@ -676,7 +719,7 @@ def crop_images(saved: list, wm: "WatermarkTool | None" = None) -> list:
                 work = wm.clean(path.name, work, mask)
             cropped = work.crop(find_crop_box(work)).convert("RGB")
             cropped.save(path, format="JPEG", quality=95, subsampling=0)
-            log(f"  cropped{' + watermark removed' if cleaned else ''} "
+            log(f"  cropped{' + watermark ' + ('blurred' if wm.method == 'blur' else 'filled') if cleaned else ''} "
                 f"{path.name}: {before} -> {cropped.size}")
             cropped_ok.append((path, src))
         except Exception as e:
@@ -782,8 +825,11 @@ def main():
     root = f"{args.rclone_remote}:"
     parent = args.folder_name.strip("/")
 
-    wm = WatermarkTool(args.watermark, args.wm_width_percent, args.wm_height_percent)
-    log(f"Watermark removal: {args.watermark.upper()}")
+    wm = WatermarkTool(args.watermark, args.wm_width_percent, args.wm_height_percent,
+                       args.wm_method, args.wm_blur)
+    log(f"Watermark: {args.watermark.upper()}"
+        + (f" ({args.wm_method}, blur {args.wm_blur:g})" if args.watermark != "off"
+           and args.wm_method == "blur" else ""))
 
     # Set up the sheet first, so bad credentials fail before any scraping
     sheet = None
