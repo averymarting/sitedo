@@ -92,16 +92,13 @@ WM_DEFAULT_HEIGHT_PERCENT = 18.0  # manual left/right/both: box height, % of ima
 
 # auto mode: images are measured as if they were WM_NORM_WIDTH px wide
 WM_NORM_WIDTH = 1000
-WM_PATCH_W = 560          # corner search area (in those units) - wide enough for the whole logo
-WM_PATCH_H = 300          # ...and tall enough for the tagline above the big text
+WM_PATCH_W = 640          # corner search area (in those units) - wide enough for a big logo
+WM_PATCH_H = 320
 WM_MIN_IMAGES = 8         # images needed before auto mode trusts what it learned
-WM_MIN_HITS = 0.35        # share of the learned logo outline an image must contain
-WM_SHIFT = 6              # logo may sit a few px off between images: search +-6 px
-WM_SHIFT_STEP = 2
-WM_FORCE_SHARE = 0.30     # logo found in >=30% of a gallery -> blur that corner in ALL images
-WM_FORCE_MIN_IMAGES = 4   # need at least this many images before forcing
-WM_MASK_PAD = 14          # padding around the learned logo box
-WM_CORE_MIN_DELTA = 0.10  # lower = also learns the faint parts of the logo
+WM_MIN_HITS = 0.50        # share of the learned logo outline an image must contain
+WM_MASK_GROW = 8          # extra px around the logo outline that get blurred
+WM_TPL_SCALES = (0.85, 0.92, 1.0, 1.08, 1.15)  # logo sizes tried when searching a corner
+WM_TPL_MIN_HITS = 0.62    # share of the full logo outline needed to accept a match
 WM_FSR_MAX_PIXELS = 60000 # bigger areas use the faster (lower quality) fill
 WM_DEBUG_DIR = Path("wm_debug")
 WM_DEBUG_SAMPLES = 8      # before/after pictures saved per run
@@ -437,10 +434,8 @@ def find_crop_box(img):
 # auto  : learns the logo from the images themselves. The same logo sits at the
 #         same spot in every image, so its outline shows up again and again at the
 #         same pixels, while real picture content does not. From that the script
-#         builds a padded box around the whole logo and, for every image, checks
-#         each top corner (with a small position tolerance) to see if the logo is
-#         there. If a corner is found in enough images of a gallery, it is
-#         blurred in ALL images of that gallery.
+#         builds a tight mask of the logo and, for every image, checks each top
+#         corner to see if the logo is there. Only the logo itself is filled in.
 # left / right / both : fills a fixed box in those corners (no detection).
 
 CORNERS = ("left", "right")
@@ -552,6 +547,7 @@ class WatermarkTool:
         self.edge_sum = {c: np.zeros((WM_PATCH_H, WM_PATCH_W), np.float32) for c in CORNERS}
         self.n = 0
         self.models = {}
+        self.templates = []   # full logo shape learned from the strongest corner
         self.samples_saved = 0
 
     # ---- auto mode: learning ------------------------------------------------
@@ -576,32 +572,69 @@ class WatermarkTool:
             avg = self.edge_sum[c] / self.n
             base = float(avg.mean())
             # outline pixels must recur far more often than chance would explain
-            thr = base + max(WM_CORE_MIN_DELTA, 3.0 * math.sqrt(base * (1 - base) / self.n))
+            thr = base + max(0.15, 3.5 * math.sqrt(base * (1 - base) / self.n))
             core = avg > thr
 
-            # join letters into word-blobs, drop small specks
-            closed = cv2.morphologyEx(core.astype(np.uint8), cv2.MORPH_CLOSE, _ellipse(15))
+            closed = cv2.morphologyEx(core.astype(np.uint8), cv2.MORPH_CLOSE, _ellipse(7))
             count, labels, stats, _ = cv2.connectedComponentsWithStats(closed)
             keep = np.zeros_like(core)
             for i in range(1, count):
-                if stats[i, cv2.CC_STAT_AREA] >= 120:
+                if stats[i, cv2.CC_STAT_AREA] >= 80:
                     keep |= labels == i
             core &= keep
-            if int(core.sum()) < 100:
+            if int(core.sum()) < 150:
                 continue
 
-            # mask = one padded rectangle around the whole logo (letters + tagline),
-            # so no part of the logo is left sharp
-            ys, xs = np.nonzero(core)
-            y0 = max(0, int(ys.min()) - WM_MASK_PAD)
-            y1 = min(WM_PATCH_H, int(ys.max()) + 1 + WM_MASK_PAD)
-            x0 = max(0, int(xs.min()) - WM_MASK_PAD)
-            x1 = min(WM_PATCH_W, int(xs.max()) + 1 + WM_MASK_PAD)
-            mask = np.zeros((WM_PATCH_H, WM_PATCH_W), np.uint8)
-            mask[y0:y1, x0:x1] = 255
+            grown = cv2.dilate(core.astype(np.uint8) * 255, _ellipse(2 * WM_MASK_GROW + 1))
+            contours, _ = cv2.findContours(grown, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            filled = np.zeros_like(grown)
+            cv2.drawContours(filled, contours, -1, 255, cv2.FILLED)  # fills letter interiors
+            self.models[c] = {"core": core, "mask": filled,
+                              "strength": float(avg[core].sum())}
+            self._save_model_debug(c, avg, filled)
+        self._build_templates()
 
-            self.models[c] = {"core": core, "mask": mask, "ys": ys, "xs": xs}
-            self._save_model_debug(c, avg, mask)
+    def _build_templates(self):
+        """Cut the complete logo out of the strongest corner's model.
+
+        The same logo shows up in both corners, but a corner where it is rare only
+        learns scattered pieces of it. Searching that corner for the COMPLETE shape
+        (at any position, a few sizes) finds the whole logo even from one example.
+        """
+        self.templates = []
+        if not self.models:
+            return
+        ref = max(self.models.values(), key=lambda m: m["strength"])
+        ys, xs = np.nonzero(ref["mask"])
+        y0, y1, x0, x1 = ys.min(), ys.max() + 1, xs.min(), xs.max() + 1
+        core = ref["core"][y0:y1, x0:x1].astype(np.float32)
+        mask = ref["mask"][y0:y1, x0:x1]
+        for sc in WM_TPL_SCALES:
+            tw, th = max(8, round(core.shape[1] * sc)), max(8, round(core.shape[0] * sc))
+            if th >= WM_PATCH_H or tw >= WM_PATCH_W:
+                continue
+            tc = (cv2.resize(core, (tw, th), interpolation=cv2.INTER_AREA) > 0.4).astype(np.float32)
+            tm = cv2.resize(mask, (tw, th), interpolation=cv2.INTER_LINEAR)
+            tm = ((tm > 127).astype(np.uint8)) * 255
+            if tc.sum() >= 100:
+                self.templates.append((tc, float(tc.sum()), tm))
+        try:
+            WM_DEBUG_DIR.mkdir(exist_ok=True)
+            cv2.imwrite(str(WM_DEBUG_DIR / "learned_full_logo.png"),
+                        np.hstack([(core * 255).astype(np.uint8), mask]))
+        except Exception:
+            pass
+
+    def _match_templates(self, edges):
+        """Best (hits, x, y, template mask) of the full logo anywhere in this corner."""
+        ef = edges.astype(np.float32)
+        best = (0.0, 0, 0, None)
+        for tc, tsum, tm in self.templates:
+            ov = cv2.matchTemplate(ef, tc, cv2.TM_CCORR)
+            _, mx, _, loc = cv2.minMaxLoc(ov)
+            if mx / tsum > best[0]:
+                best = (mx / tsum, loc[0], loc[1], tm)
+        return best
 
     def _save_model_debug(self, corner, avg, mask):
         try:
@@ -612,30 +645,27 @@ class WatermarkTool:
         except Exception:
             pass
 
-    # ---- auto mode: detection (tolerant to small position shifts) -----------
-    def _detect(self, gray):
-        """Return [(corner, score)] for corners where the learned logo is present."""
-        found = []
-        for corner, model in self.models.items():
-            edges = _corner_edges(gray, corner)
-            if edges is None:
-                continue
-            ys, xs = model["ys"], model["xs"]
-            total = float(len(ys))
-            best = 0.0
-            for dy in range(-WM_SHIFT, WM_SHIFT + 1, WM_SHIFT_STEP):
-                yy = ys + dy
-                ok_y = (yy >= 0) & (yy < WM_PATCH_H)
-                for dx in range(-WM_SHIFT, WM_SHIFT + 1, WM_SHIFT_STEP):
-                    xx = xs + dx
-                    ok = ok_y & (xx >= 0) & (xx < WM_PATCH_W)
-                    hits = float(edges[yy[ok], xx[ok]].sum()) / total
-                    if hits > best:
-                        best = hits
-            density = float(edges.mean())
-            if best >= max(WM_MIN_HITS, density + 0.20):
-                found.append((corner, best))
-        return found
+    # ---- auto mode: detection -----------------------------------------------
+    def _corner_logo_mask(self, edges, corner):
+        """Mask (patch coordinates) of the logo in this corner, or None if absent."""
+        density = float(edges.mean())
+        piece = np.zeros((WM_PATCH_H, WM_PATCH_W), np.uint8)
+        found = False
+
+        model = self.models.get(corner)
+        if model is not None:  # logo at its usual spot in this corner
+            hits = float((edges & model["core"]).sum()) / float(model["core"].sum())
+            if hits >= max(WM_MIN_HITS, density + 0.25):
+                piece |= model["mask"]
+                found = True
+
+        if self.templates:  # complete logo shape, anywhere in this corner
+            hits, x, y, tm = self._match_templates(edges)
+            if tm is not None and hits >= max(WM_TPL_MIN_HITS, density + 0.30):
+                th, tw = tm.shape
+                piece[y:y + th, x:x + tw] |= tm
+                found = True
+        return piece if found else None
 
     def _auto_masks(self, paths):
         self._learn(paths)
@@ -643,49 +673,29 @@ class WatermarkTool:
             log(f"  Watermark auto: no logo learned yet ({self.n} image(s) seen, "
                 f"need {WM_MIN_IMAGES}+ with a repeating logo). Left untouched.")
             return {}
-
-        # pass 1: detect per image
-        info = {}
-        counts = {c: 0 for c in CORNERS}
+        masks = {}
+        per_corner = {c: 0 for c in CORNERS}
         for path in paths:
             gray = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
             if gray is None:
                 continue
             h, w = gray.shape
-            hit = {c for c, _ in self._detect(gray)}
-            for c in hit:
-                counts[c] += 1
-            info[path] = (w, h, hit)
-
-        # pass 2: a corner that is clearly present in the gallery is blurred
-        # in EVERY image of it (fixes "sometimes it does not blur")
-        forced = set()
-        if len(info) >= WM_FORCE_MIN_IMAGES:
-            for c in self.models:
-                if counts[c] / len(info) >= WM_FORCE_SHARE:
-                    forced.add(c)
-
-        masks = {}
-        applied = {c: 0 for c in CORNERS}
-        for path, (w, h, hit) in info.items():
             mask = np.zeros((h, w), np.uint8)
-            for corner in (hit | forced):
-                if corner not in self.models:
+            for corner in CORNERS:
+                edges = _corner_edges(gray, corner)
+                if edges is None:
                     continue
-                box = _corner_box(w, h, corner)
-                if box is None:
+                piece = self._corner_logo_mask(edges, corner)
+                if piece is None:
                     continue
-                x0, rw, rh = box
-                part = cv2.resize(self.models[corner]["mask"], (rw, rh),
-                                  interpolation=cv2.INTER_LINEAR)
+                x0, rw, rh = _corner_box(w, h, corner)
+                part = cv2.resize(piece, (rw, rh), interpolation=cv2.INTER_LINEAR)
                 mask[0:rh, x0:x0 + rw] |= (part > 127).astype(np.uint8) * 255
-                applied[corner] += 1
+                per_corner[corner] += 1
             if mask.any():
                 masks[path] = mask
-
-        log(f"  Watermark auto: detected L {counts['left']} / R {counts['right']} "
-            f"of {len(info)} image(s); blurred L {applied['left']} / R {applied['right']}"
-            f"{' (forced: ' + ', '.join(sorted(forced)) + ')' if forced else ''}; "
+        log(f"  Watermark auto: logo found in {len(masks)}/{len(paths)} image(s) "
+            f"(left {per_corner['left']}, right {per_corner['right']}); "
             f"learned from {self.n} image(s).")
         return masks
 
@@ -769,10 +779,8 @@ def crop_images(saved: list, wm: "WatermarkTool | None" = None) -> list:
                 work = wm.clean(path.name, work, mask)
             cropped = work.crop(find_crop_box(work)).convert("RGB")
             cropped.save(path, format="JPEG", quality=95, subsampling=0)
-            tag = ""
-            if cleaned:
-                tag = " + watermark " + ("blurred" if wm.method == "blur" else "filled")
-            log(f"  cropped{tag} {path.name}: {before} -> {cropped.size}")
+            log(f"  cropped{' + watermark ' + ('blurred' if wm.method == 'blur' else 'filled') if cleaned else ''} "
+                f"{path.name}: {before} -> {cropped.size}")
             cropped_ok.append((path, src))
         except Exception as e:
             log(f"  FAILED to crop {path.name}: {e}")
