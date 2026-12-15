@@ -17,6 +17,26 @@ on:
         description: "Mega.nz folder path to save albums into"
         required: true
         type: string
+      remove_wm_top_left:
+        description: "Remove watermark/logo from the TOP-LEFT corner (optional)"
+        required: false
+        default: false
+        type: boolean
+      remove_wm_top_right:
+        description: "Remove watermark/logo from the TOP-RIGHT corner (optional)"
+        required: false
+        default: false
+        type: boolean
+      wm_width_percent:
+        description: "Watermark box width, % of image width (used only if a corner is ticked)"
+        required: false
+        default: "20"
+        type: string
+      wm_height_percent:
+        description: "Watermark box height, % of image height (used only if a corner is ticked)"
+        required: false
+        default: "10"
+        type: string
       max_idle_scrolls:
         description: "Stop after this many scrolls with no new albums (per page)"
         required: false
@@ -62,7 +82,7 @@ jobs:
           python-version: "3.11"
 
       - name: Install Python dependencies
-        run: pip install -r requirements.txt numpy pillow
+        run: pip install -r requirements.txt numpy pillow opencv-python-headless
 
       - name: Install Playwright browsers
         run: playwright install --with-deps chromium
@@ -86,6 +106,10 @@ jobs:
         env:
           PAGE_URL: ${{ inputs.page_url }}
           MEGA_FOLDER_NAME: ${{ inputs.mega_folder_name }}
+          REMOVE_WM_TOP_LEFT: ${{ inputs.remove_wm_top_left }}
+          REMOVE_WM_TOP_RIGHT: ${{ inputs.remove_wm_top_right }}
+          WM_WIDTH_PERCENT: ${{ inputs.wm_width_percent }}
+          WM_HEIGHT_PERCENT: ${{ inputs.wm_height_percent }}
           MAX_IDLE_SCROLLS: ${{ inputs.max_idle_scrolls }}
           MAX_ALBUMS: ${{ inputs.max_albums }}
           SPREADSHEET_ID: ${{ inputs.spreadsheet_id }}
