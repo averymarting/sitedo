@@ -28,6 +28,19 @@ on:
           - left
           - right
           - both
+      wm_method:
+        description: "How to hide the watermark: blur = Gaussian blur on the logo area | fill = repaint it from the surroundings"
+        required: false
+        default: blur
+        type: choice
+        options:
+          - blur
+          - fill
+      wm_blur_strength:
+        description: "Blur strength (Gaussian radius, only for blur). Higher = blurrier. 30 is a good start"
+        required: false
+        default: "30"
+        type: string
       wm_width_percent:
         description: "Only for left/right/both: box width, % of image width"
         required: false
@@ -112,6 +125,8 @@ jobs:
           PAGE_URL: ${{ inputs.page_url }}
           MEGA_FOLDER_NAME: ${{ inputs.mega_folder_name }}
           WATERMARK_MODE: ${{ inputs.watermark_mode }}
+          WM_METHOD: ${{ inputs.wm_method }}
+          WM_BLUR: ${{ inputs.wm_blur_strength }}
           WM_WIDTH_PERCENT: ${{ inputs.wm_width_percent }}
           WM_HEIGHT_PERCENT: ${{ inputs.wm_height_percent }}
           MAX_IDLE_SCROLLS: ${{ inputs.max_idle_scrolls }}
