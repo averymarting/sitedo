@@ -6,8 +6,8 @@ sitesdo.py
    title from every ".item-post" element.
 2. Opens each gallery and collects the full-size .jpg URLs (data-full-src) from
    "#eb-gallery", plus the tags from ".block-tags".
-3. For each gallery: downloads ALL new images, (optionally) removes a watermark
-   from the top-left / top-right corner, crops them, uploads them to
+3. For each gallery: downloads ALL new images, optionally crops them, optionally
+   detects & blurs matching logos (from logo.png), uploads them to
    <mega_folder>/<gallery title>/ (via rclone), logs
    File Name | Caption | Folder | Hashtags to a Google Sheet, then records the
    image URLs in urls_already_downloaded.txt at the ROOT of the Mega remote.
@@ -19,24 +19,22 @@ A gallery URL can also be passed directly instead of a listing page.
 
 Usage:
     python sitesdo.py --url "https://example.com/page" --folder-name "MyFolder"
-    python sitesdo.py --url "..." --folder-name "X" --watermark auto
-    (--watermark: off | auto | left | right | both)
-    (--wm-method: blur (default) | fill ; --wm-blur 30 = blur strength)
+    python sitesdo.py --url "https://example.com/page" --folder-name "MyFolder" --no-crop --blur-logo
 
 Env vars (GitHub Actions): PAGE_URL, MEGA_FOLDER_NAME, MAX_IDLE_SCROLLS,
 MAX_ALBUMS, SPREADSHEET_ID, SHEET_TAB, DOWNLOAD_CONCURRENCY, UPLOAD_TRANSFERS,
-RCLONE_CONFIG_PATH, RCLONE_REMOTE_NAME, GOOGLE_APPLICATION_CREDENTIALS,
-WATERMARK_MODE, WM_METHOD, WM_BLUR, WM_WIDTH_PERCENT, WM_HEIGHT_PERCENT
+CROP_IMAGES, BLUR_LOGO, LOGO_PATH, RCLONE_CONFIG_PATH, RCLONE_REMOTE_NAME,
+GOOGLE_APPLICATION_CREDENTIALS
 """
 
 import argparse
 import datetime
-import math
 import os
 import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -45,10 +43,12 @@ from urllib.parse import urljoin, urlparse
 import cv2
 import numpy as np
 import requests
-from PIL import Image, ImageFilter
+from PIL import Image
 from playwright.sync_api import sync_playwright
 from google.oauth2.service_account import Credentials
 from googleapiclient.discovery import build
+
+import detect_logo4
 
 SHEETS_SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
 ITEM_SELECTOR = ".item-post"
@@ -80,33 +80,6 @@ EXTRA_BOTTOM_PERCENT = 4  # EXTRA crop from bottom, as % of image height (after 
 EXTRA_BOTTOM_PX = 20      # plus this many extra pixels from the bottom
 
 MIN_SIZE = 50
-# -----------------------------------------------
-
-# ------------- WATERMARK SETTINGS --------------
-WM_MODES = ("off", "auto", "left", "right", "both")
-WM_METHODS = ("blur", "fill")
-WM_DEFAULT_METHOD = "blur"        # blur = Gaussian blur on the logo area | fill = repaint it
-WM_DEFAULT_BLUR = 30.0            # Gaussian blur radius (same meaning as PIL GaussianBlur)
-WM_DEFAULT_WIDTH_PERCENT = 32.0   # manual left/right/both: box width, % of image width
-WM_DEFAULT_HEIGHT_PERCENT = 18.0  # manual left/right/both: box height, % of image height
-
-# auto mode: images are measured as if they were WM_NORM_WIDTH px wide
-WM_NORM_WIDTH = 1000
-WM_PATCH_W = 380          # TOP strip only (in 1000-px-wide units): how far in from the corner we look
-WM_PATCH_H = 110          # TOP strip only: how far down from the very top we look (not the whole image)
-WM_MIN_IMAGES = 8         # images needed before auto mode trusts what it learned
-WM_MIN_HITS = 0.50        # share of the learned logo outline an image must contain
-WM_SHIFT = 6              # logo may sit a few px off between images: search +-6 px
-WM_SHIFT_STEP = 2
-WM_FORCE_SHARE = 0.40     # corner counts as 'logo present' if found in >=40% of a gallery's images
-WM_FORCE_MIN_IMAGES = 4   # need at least this many images before forcing
-WM_MASK_PAD = 6           # small padding around the logo shape (keeps blur off the photo)
-WM_MAX_GAP = 30           # only keep logo parts within this many px (vertically) of the main logo text
-WM_MIN_RECUR = 0.45       # an outline pixel must appear in >=45% of images to count as logo
-WM_CORE_MIN_DELTA = 0.15  # outline pixels must recur clearly more than chance
-WM_FSR_MAX_PIXELS = 60000 # bigger areas use the faster (lower quality) fill
-WM_DEBUG_DIR = Path("wm_debug")
-WM_DEBUG_SAMPLES = 8      # before/after pictures saved per run
 # -----------------------------------------------
 
 USER_AGENT = (
@@ -146,12 +119,10 @@ def log(msg: str):
     print(f"[{ts}] {msg}", flush=True)
 
 
-def env_float(name: str, default: float) -> float:
-    raw = os.environ.get(name, "").strip()
-    try:
-        return float(raw) if raw else default
-    except ValueError:
+def parse_bool(val: str | None, default: bool) -> bool:
+    if val is None or val.strip() == "":
         return default
+    return val.strip().lower() in ("1", "true", "yes", "y", "on")
 
 
 def parse_urls(raw: list[str]) -> list[str]:
@@ -183,27 +154,19 @@ def parse_args():
                    default=int(os.environ.get("DOWNLOAD_CONCURRENCY") or 10))
     p.add_argument("--upload-transfers", type=int,
                    default=int(os.environ.get("UPLOAD_TRANSFERS") or 8))
+    p.add_argument("--crop", action=argparse.BooleanOptionalAction,
+                   default=parse_bool(os.environ.get("CROP_IMAGES"), True),
+                   help="Enable or disable auto-cropping (default: enabled)")
+    p.add_argument("--blur-logo", action=argparse.BooleanOptionalAction,
+                   default=parse_bool(os.environ.get("BLUR_LOGO"), True),
+                   help="Enable or disable logo detection and blurring (default: enabled)")
+    p.add_argument("--logo-path",
+                   default=os.environ.get("LOGO_PATH") or "logo.png",
+                   help="Path to reference logo image or folder of logos (default: logo.png)")
     p.add_argument("--rclone-config",
                    default=os.environ.get("RCLONE_CONFIG_PATH", "rclone.conf"))
     p.add_argument("--rclone-remote",
                    default=os.environ.get("RCLONE_REMOTE_NAME", "mega"))
-
-    # Optional watermark removal (OFF by default)
-    p.add_argument("--watermark", choices=WM_MODES,
-                   default=(os.environ.get("WATERMARK_MODE") or "off").strip().lower(),
-                   help="off | auto (detect corner automatically) | left | right | both")
-    p.add_argument("--wm-method", choices=WM_METHODS,
-                   default=(os.environ.get("WM_METHOD") or WM_DEFAULT_METHOD).strip().lower(),
-                   help="blur = blur the logo area | fill = repaint it from its surroundings")
-    p.add_argument("--wm-blur", type=float,
-                   default=env_float("WM_BLUR", WM_DEFAULT_BLUR),
-                   help="blur strength (Gaussian radius) when --wm-method blur")
-    p.add_argument("--wm-width-percent", type=float,
-                   default=env_float("WM_WIDTH_PERCENT", WM_DEFAULT_WIDTH_PERCENT),
-                   help="left/right/both only: box width as %% of image width")
-    p.add_argument("--wm-height-percent", type=float,
-                   default=env_float("WM_HEIGHT_PERCENT", WM_DEFAULT_HEIGHT_PERCENT),
-                   help="left/right/both only: box height as %% of image height")
 
     args = p.parse_args()
     args.urls = parse_urls((args.url or []) + [os.environ.get("PAGE_URL", "")])
@@ -213,14 +176,6 @@ def parse_args():
         sys.exit("ERROR: --folder-name (or MEGA_FOLDER_NAME env var) is required")
     if not os.path.exists(args.rclone_config):
         sys.exit(f"ERROR: rclone config file not found at {args.rclone_config}")
-    if args.wm_method not in WM_METHODS:
-        sys.exit(f"ERROR: --wm-method must be one of {', '.join(WM_METHODS)}")
-    if args.wm_blur <= 0:
-        sys.exit("ERROR: --wm-blur must be greater than 0")
-    if args.watermark not in WM_MODES:
-        sys.exit(f"ERROR: --watermark must be one of {', '.join(WM_MODES)}")
-    if not (0 < args.wm_width_percent <= 100 and 0 < args.wm_height_percent <= 100):
-        sys.exit("ERROR: --wm-width-percent / --wm-height-percent must be between 0 and 100")
     return args
 
 
@@ -288,8 +243,8 @@ def find_galleries(page, url: str, max_idle: int) -> list[tuple[str, str]]:
     items = scroll_collect(page, ITEM_SELECTOR, LISTING_JS, lambda i: i.get("href"), max_idle)
     galleries = []
     for item in items:
-        href = (item.get("href") or "").strip()
-        if not href or href.startswith(("#", "javascript:")):
+        href = item["href"].strip()
+        if href.startswith(("#", "javascript:")):
             continue
         galleries.append((urljoin(page.url, href), item.get("title") or ""))
     return galleries
@@ -385,7 +340,7 @@ def download_images(urls: list[str], folder: Path, referer: str, concurrency: in
 
 
 # ---------------------------------------------------------------------------
-# Cropping
+# Cropping (Optional)
 # ---------------------------------------------------------------------------
 
 def detect_background(arr):
@@ -432,381 +387,91 @@ def find_crop_box(img):
     return (int(left), int(top), int(right), int(bottom))
 
 
-# ---------------------------------------------------------------------------
-# Optional watermark removal (top-left / top-right corners)
-# ---------------------------------------------------------------------------
-#
-# auto  : learns the logo from the images themselves. The same logo sits at the
-#         same spot in every image, so its outline shows up again and again at the
-#         same pixels, while real picture content does not. From that the script
-#         builds a padded box around the whole logo and, for every image, checks
-#         each top corner (with a small position tolerance) to see if the logo is
-#         there. If a corner is found in enough images of a gallery, it is
-#         blurred in ALL images of that gallery.
-# left / right / both : fills a fixed box in those corners (no detection).
-
-CORNERS = ("left", "right")
-_K3 = np.ones((3, 3), np.uint8)
-
-
-def _ellipse(size: int):
-    return cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size))
-
-
-def _corner_box(w: int, h: int, corner: str):
-    """(x0, rw, rh) of the corner search area in real pixels, or None if too small."""
-    s = WM_NORM_WIDTH / w
-    if h * s < WM_PATCH_H:
-        return None
-    rw = min(w, max(1, round(WM_PATCH_W / s)))
-    rh = min(h, max(1, round(WM_PATCH_H / s)))
-    return (0 if corner == "left" else w - rw), rw, rh
-
-
-def _corner_edges(gray, corner: str):
-    """Edge map (bool) of one corner, at the normalised scale. None if unusable."""
-    h, w = gray.shape
-    box = _corner_box(w, h, corner)
-    if box is None:
-        return None
-    x0, rw, rh = box
-    patch = gray[0:rh, x0:x0 + rw]
-    interp = cv2.INTER_AREA if rw > WM_PATCH_W else cv2.INTER_LINEAR
-    patch = cv2.resize(patch, (WM_PATCH_W, WM_PATCH_H), interpolation=interp)
-    edges = cv2.Canny(cv2.GaussianBlur(patch, (3, 3), 0), 50, 150)
-    edges = cv2.dilate(edges, _K3) > 0
-    edges[:4, :] = False
-    edges[-4:, :] = False
-    edges[:, :4] = False
-    edges[:, -4:] = False
-    return edges
-
-
-def inpaint_with_mask(rgb: np.ndarray, mask: np.ndarray) -> np.ndarray:
-    """Fill the masked pixels from their surroundings (works on a small window only)."""
-    h, w = mask.shape
-    ys, xs = np.nonzero(mask)
-    if ys.size == 0:
-        return rgb
-    pad = max(24, int(0.04 * w))
-    y0, y1 = max(0, ys.min() - pad), min(h, ys.max() + 1 + pad)
-    x0, x1 = max(0, xs.min() - pad), min(w, xs.max() + 1 + pad)
-    roi = np.ascontiguousarray(rgb[y0:y1, x0:x1])
-    m = ((mask[y0:y1, x0:x1] > 0).astype(np.uint8)) * 255
-    m = cv2.dilate(m, _K3)  # also catch anti-aliased edges
-
-    filled = None
-    if hasattr(cv2, "xphoto") and cv2.countNonZero(m) <= WM_FSR_MAX_PIXELS:
-        try:  # texture-aware fill (continues leaves, hair, bricks...) - no smears
-            dst = np.zeros_like(roi)
-            cv2.xphoto.inpaint(roi, cv2.bitwise_not(m), dst, cv2.xphoto.INPAINT_FSR_FAST)
-            if dst[m > 0].any():
-                filled = np.where(m[..., None] > 0, dst, roi)
-        except Exception:
-            filled = None
-    if filled is None:  # fallback: plain OpenCV fill
-        filled = cv2.inpaint(roi, m, 3, cv2.INPAINT_TELEA)
-
-    # soft edge so the repaired area melts into the photo
-    soft = cv2.GaussianBlur(cv2.dilate(m, _K3).astype(np.float32) / 255.0, (0, 0), 1.5)
-    soft = np.clip(soft * 1.3, 0, 1)[..., None]
-    blended = filled.astype(np.float32) * soft + roi.astype(np.float32) * (1 - soft)
-
-    out = rgb.copy()
-    out[y0:y1, x0:x1] = np.clip(blended + 0.5, 0, 255).astype(np.uint8)
-    return out
-
-
-def blur_with_mask(rgb: np.ndarray, mask: np.ndarray, radius: float) -> np.ndarray:
-    """Gaussian-blur ONLY the masked area (nothing is filled or repainted)."""
-    h, w = mask.shape
-    ys, xs = np.nonzero(mask)
-    if ys.size == 0:
-        return rgb
-    pad = int(radius * 3) + 8  # context so the blur is smooth right up to the mask edge
-    y0, y1 = max(0, ys.min() - pad), min(h, ys.max() + 1 + pad)
-    x0, x1 = max(0, xs.min() - pad), min(w, xs.max() + 1 + pad)
-    roi = np.ascontiguousarray(rgb[y0:y1, x0:x1])
-    blurred = np.array(Image.fromarray(roi).filter(ImageFilter.GaussianBlur(radius)))
-
-    m = ((mask[y0:y1, x0:x1] > 0).astype(np.uint8)) * 255
-    m = cv2.dilate(m, _K3)
-    soft = cv2.GaussianBlur(m.astype(np.float32) / 255.0, (0, 0), 2.0)  # soft edge
-    soft = np.clip(soft * 1.2, 0, 1)[..., None]
-    mixed = blurred.astype(np.float32) * soft + roi.astype(np.float32) * (1 - soft)
-
-    out = rgb.copy()
-    out[y0:y1, x0:x1] = np.clip(mixed + 0.5, 0, 255).astype(np.uint8)
-    return out
-
-
-class WatermarkTool:
-    """Builds a removal mask for each image (auto-detected or fixed box) and applies it."""
-
-    def __init__(self, mode: str, w_pct: float, h_pct: float,
-                 method: str = WM_DEFAULT_METHOD, blur: float = WM_DEFAULT_BLUR):
-        self.mode = mode
-        self.method = method
-        self.blur = blur
-        self.w_pct = w_pct
-        self.h_pct = h_pct
-        self.enabled = mode != "off"
-        self.edge_sum = {c: np.zeros((WM_PATCH_H, WM_PATCH_W), np.float32) for c in CORNERS}
-        self.n = 0
-        self.models = {}
-        self.samples_saved = 0
-
-    # ---- auto mode: learning ------------------------------------------------
-    def _learn(self, paths):
-        for path in paths:
-            gray = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
-            if gray is None:
-                continue
-            maps = {c: _corner_edges(gray, c) for c in CORNERS}
-            if any(m is None for m in maps.values()):
-                continue
-            for c in CORNERS:
-                self.edge_sum[c] += maps[c]
-            self.n += 1
-        self._build_models()
-
-    def _build_models(self):
-        self.models = {}
-        if self.n < WM_MIN_IMAGES:
-            return
-        for c in CORNERS:
-            avg = self.edge_sum[c] / self.n
-            base = float(avg.mean())
-            thr = base + max(WM_CORE_MIN_DELTA, 3.5 * math.sqrt(base * (1 - base) / self.n))
-            # a real logo repeats in (almost) every image; photo content does not
-            core = (avg > thr) & (avg >= WM_MIN_RECUR)
-
-            # drop long straight lines (picture border / frame) - never part of a logo
-            colf = (core.mean(axis=0) > 0.6).astype(np.uint8).reshape(1, -1)
-            rowf = (core.mean(axis=1) > 0.6).astype(np.uint8).reshape(-1, 1)
-            colf = cv2.dilate(colf, np.ones((1, 5), np.uint8)).ravel() > 0
-            rowf = cv2.dilate(rowf, np.ones((5, 1), np.uint8)).ravel() > 0
-            core[:, colf] = False
-            core[rowf, :] = False
-
-            # join letters into word blobs, drop specks and thin lines
-            closed = cv2.morphologyEx(core.astype(np.uint8), cv2.MORPH_CLOSE, _ellipse(11))
-            count, labels, stats, _ = cv2.connectedComponentsWithStats(closed)
-            comps = [i for i in range(1, count)
-                     if stats[i, cv2.CC_STAT_AREA] >= 100
-                     and stats[i, cv2.CC_STAT_WIDTH] >= 12
-                     and stats[i, cv2.CC_STAT_HEIGHT] <= 3 * stats[i, cv2.CC_STAT_WIDTH]]
-            if not comps:
-                continue
-
-            # keep only parts close (vertically) to the main logo text
-            main = max(comps, key=lambda i: stats[i, cv2.CC_STAT_AREA])
-            my0 = int(stats[main, cv2.CC_STAT_TOP])
-            my1 = my0 + int(stats[main, cv2.CC_STAT_HEIGHT])
-            keep_ids = []
-            for i in comps:
-                cy0 = int(stats[i, cv2.CC_STAT_TOP])
-                cy1 = cy0 + int(stats[i, cv2.CC_STAT_HEIGHT])
-                if cy1 >= my0 - WM_MAX_GAP and cy0 <= my1 + WM_MAX_GAP:
-                    keep_ids.append(i)
-            core &= np.isin(labels, keep_ids)
-            if int(core.sum()) < 100:
-                continue
-
-            # mask = filled outline of each logo part + a small pad (no big rectangle)
-            shape = np.zeros((WM_PATCH_H, WM_PATCH_W), np.uint8)
-            for i in keep_ids:
-                pts = cv2.findNonZero((labels == i).astype(np.uint8))
-                cv2.fillConvexPoly(shape, cv2.convexHull(pts), 255)
-            shape = cv2.morphologyEx(shape, cv2.MORPH_CLOSE, _ellipse(25))
-            mask = cv2.dilate(shape, _ellipse(2 * WM_MASK_PAD + 1))
-
-            # drop any small leftover islands (these would show up as blur "dots")
-            n2, lab2, st2, _ = cv2.connectedComponentsWithStats((mask > 0).astype(np.uint8))
-            if n2 > 2:
-                areas = st2[1:, cv2.CC_STAT_AREA]
-                good = [1 + k for k, ar in enumerate(areas) if ar >= 0.25 * areas.max()]
-                mask = np.isin(lab2, good).astype(np.uint8) * 255
-
-            ys, xs = np.nonzero(core)
-            self.models[c] = {"core": core, "mask": mask, "ys": ys, "xs": xs}
-            self._save_model_debug(c, avg, mask)
-
-    def _save_model_debug(self, corner, avg, mask):
-        try:
-            WM_DEBUG_DIR.mkdir(exist_ok=True)
-            heat = np.clip(avg * 255, 0, 255).astype(np.uint8)
-            both = np.hstack([heat, mask])
-            cv2.imwrite(str(WM_DEBUG_DIR / f"learned_{corner}.png"), both)
-        except Exception:
-            pass
-
-    # ---- auto mode: detection (tolerant to small position shifts) -----------
-    def _detect(self, gray):
-        """Return [(corner, score)] for corners where the learned logo is present."""
-        found = []
-        for corner, model in self.models.items():
-            edges = _corner_edges(gray, corner)
-            if edges is None:
-                continue
-            ys, xs = model["ys"], model["xs"]
-            total = float(len(ys))
-            best = 0.0
-            for dy in range(-WM_SHIFT, WM_SHIFT + 1, WM_SHIFT_STEP):
-                yy = ys + dy
-                ok_y = (yy >= 0) & (yy < WM_PATCH_H)
-                for dx in range(-WM_SHIFT, WM_SHIFT + 1, WM_SHIFT_STEP):
-                    xx = xs + dx
-                    ok = ok_y & (xx >= 0) & (xx < WM_PATCH_W)
-                    hits = float(edges[yy[ok], xx[ok]].sum()) / total
-                    if hits > best:
-                        best = hits
-            density = float(edges.mean())
-            if best >= max(WM_MIN_HITS, density + 0.20):
-                found.append((corner, best))
-        return found
-
-    def _auto_masks(self, paths):
-        self._learn(paths)
-        if not self.models:
-            log(f"  Watermark auto: no logo learned yet ({self.n} image(s) seen, "
-                f"need {WM_MIN_IMAGES}+ with a repeating logo). Left untouched.")
-            return {}
-
-        # pass 1: look for the logo in the TOP strip of every image
-        info = {}
-        counts = {c: 0 for c in CORNERS}
-        for path in paths:
-            gray = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
-            if gray is None:
-                continue
-            h, w = gray.shape
-            hit = {c for c, _ in self._detect(gray)}
-            for c in hit:
-                counts[c] += 1
-            info[path] = (w, h, hit)
-
-        # pass 2: a corner is only blurred if the logo is really there in this gallery.
-        # A corner with only a few random hits is ignored (that is what made dots).
-        big = len(info) >= WM_FORCE_MIN_IMAGES
-        confirmed = {c for c in self.models
-                     if big and counts[c] / len(info) >= WM_FORCE_SHARE}
-
-        masks = {}
-        applied = {c: 0 for c in CORNERS}
-        for path, (w, h, hit) in info.items():
-            mask = np.zeros((h, w), np.uint8)
-            corners = confirmed if big else hit
-            for corner in corners:
-                if corner not in self.models:
-                    continue
-                box = _corner_box(w, h, corner)
-                if box is None:
-                    continue
-                x0, rw, rh = box
-                part = cv2.resize(self.models[corner]["mask"], (rw, rh),
-                                  interpolation=cv2.INTER_LINEAR)
-                mask[0:rh, x0:x0 + rw] |= (part > 127).astype(np.uint8) * 255
-                applied[corner] += 1
-            if mask.any():
-                masks[path] = mask
-
-        log(f"  Watermark auto: top strip checked in {len(info)} image(s); "
-            f"logo seen L {counts['left']} / R {counts['right']}; "
-            f"blurred L {applied['left']} / R {applied['right']}"
-            f"{' (confirmed: ' + ', '.join(sorted(confirmed)) + ')' if confirmed else ' (no corner confirmed)'}; "
-            f"learned from {self.n} image(s).")
-        return masks
-
-    # ---- manual modes -------------------------------------------------------
-    def _box_masks(self, paths):
-        masks = {}
-        for path in paths:
-            try:
-                with Image.open(path) as img:
-                    w, h = img.size
-            except Exception:
-                continue
-            bw = max(1, int(w * self.w_pct / 100))
-            bh = max(1, int(h * self.h_pct / 100))
-            mask = np.zeros((h, w), np.uint8)
-            if self.mode in ("left", "both"):
-                mask[0:bh, 0:bw] = 255
-            if self.mode in ("right", "both"):
-                mask[0:bh, w - bw:w] = 255
-            masks[path] = mask
-        return masks
-
-    # ---- public -------------------------------------------------------------
-    def masks_for(self, saved: list) -> dict:
-        """{file path: mask} for the images that need cleaning."""
-        if not self.enabled:
-            return {}
-        paths = [p for p, _ in saved]
-        try:
-            return self._auto_masks(paths) if self.mode == "auto" else self._box_masks(paths)
-        except Exception as e:
-            log(f"  Watermark detection failed, images left untouched: {e}")
-            return {}
-
-    def clean(self, name: str, img, mask):
-        before = np.array(img.convert("RGB"))
-        if self.method == "blur":
-            after = blur_with_mask(before, mask, self.blur)
-        else:
-            after = inpaint_with_mask(before, mask)
-        self._save_sample(name, before, after, mask)
-        return Image.fromarray(after)
-
-    def _save_sample(self, name, before, after, mask):
-        if self.samples_saved >= WM_DEBUG_SAMPLES:
-            return
-        try:
-            ys, xs = np.nonzero(mask)
-            pad = 30
-            y0, y1 = max(0, ys.min() - pad), min(mask.shape[0], ys.max() + pad)
-            x0, x1 = max(0, xs.min() - pad), min(mask.shape[1], xs.max() + pad)
-            pair = np.hstack([before[y0:y1, x0:x1], after[y0:y1, x0:x1]])
-            WM_DEBUG_DIR.mkdir(exist_ok=True)
-            Image.fromarray(pair).save(WM_DEBUG_DIR / f"before_after_{Path(name).stem}.jpg",
-                                       quality=90)
-            self.samples_saved += 1
-        except Exception:
-            pass
-
-
-# ---------------------------------------------------------------------------
-# Cropping + watermark removal, one save per image
-# ---------------------------------------------------------------------------
-
-def crop_images(saved: list, wm: "WatermarkTool | None" = None) -> list:
-    """Remove watermarks (optional), crop and save each file in place.
-
-    Files that fail are deleted, never uploaded.
-    """
-    masks = wm.masks_for(saved) if wm and wm.enabled else {}
+def crop_images(saved: list) -> list:
+    """Crop each file in place. Files that fail are deleted, never uploaded."""
     cropped_ok = []
     for path, src in saved:
         try:
             with Image.open(path) as img:
                 img.load()
-                work = img.convert("RGB")
+                cropped = img.crop(find_crop_box(img)).convert("RGB")
                 before = img.size
-            mask = masks.get(path)
-            cleaned = mask is not None and mask.any()
-            if cleaned:
-                work = wm.clean(path.name, work, mask)
-            cropped = work.crop(find_crop_box(work)).convert("RGB")
             cropped.save(path, format="JPEG", quality=95, subsampling=0)
-            tag = ""
-            if cleaned:
-                tag = " + watermark " + ("blurred" if wm.method == "blur" else "filled")
-            log(f"  cropped{tag} {path.name}: {before} -> {cropped.size}")
+            log(f"  cropped {path.name}: {before} -> {cropped.size}")
             cropped_ok.append((path, src))
         except Exception as e:
             log(f"  FAILED to crop {path.name}: {e}")
             path.unlink(missing_ok=True)
     return cropped_ok
+
+
+# ---------------------------------------------------------------------------
+# Logo Detection & Blurring (via detect_logo4)
+# ---------------------------------------------------------------------------
+
+_DETECT_LOCK = threading.Lock()
+
+
+def init_logos(logo_arg: str) -> list:
+    """Load reference logo(s) from a file (e.g. repo root logo.png) or folder."""
+    target = Path(logo_arg)
+    if not target.is_absolute():
+        repo_candidate = Path(__file__).resolve().parent / target
+        if repo_candidate.exists():
+            target = repo_candidate
+
+    logo_paths = []
+    if target.is_file():
+        logo_paths = [target]
+    elif target.is_dir():
+        logo_paths = sorted(p for p in target.iterdir() if p.suffix.lower() in detect_logo4.EXTS)
+
+    if not logo_paths:
+        sys.exit(f"ERROR: Logo file/folder not found at '{logo_arg}' (resolved: {target})")
+
+    logos = [detect_logo4.load_logo(p, debug=False) for p in logo_paths]
+    log(f"Loaded {len(logos)} logo template(s) for blurring: {', '.join(l['name'] for l in logos)}")
+    return logos
+
+
+def blur_logos(saved: list, logos: list) -> list:
+    """Run detect_logo4 on each image in place and blur matched logo boxes."""
+    if not saved or not logos:
+        return saved
+
+    def process_one(item):
+        path, src = item
+        img = detect_logo4.read_image(path, cv2.IMREAD_COLOR)
+        if img is None:
+            raise RuntimeError("unreadable image")
+        with _DETECT_LOCK:
+            ok, score, box, how = detect_logo4.detect(img, logos)
+        if ok and box is not None:
+            detect_logo4.blur_box(img, box)
+            detect_logo4.save_image(path, img)
+        return path, src, ok, score, how
+
+    processed_ok = []
+    workers = min(detect_logo4.WORKERS, len(saved))
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+        futures = {ex.submit(process_one, item): item for item in saved}
+        for future in as_completed(futures):
+            orig_path, orig_src = futures[future]
+            try:
+                path, src, ok, score, how = future.result()
+                if ok:
+                    log(f"  blurred logo in {path.name}: score {score:.2f} [{how}]")
+                else:
+                    log(f"  no logo match in {path.name} (best score {score:.2f})")
+                processed_ok.append((path, src))
+            except Exception as e:
+                log(f"  FAILED logo detection on {orig_path.name}: {e}")
+                orig_path.unlink(missing_ok=True)
+
+    # Preserve original gallery ordering
+    order = {src: idx for idx, (_, src) in enumerate(saved)}
+    processed_ok.sort(key=lambda item: order[item[1]])
+    return processed_ok
 
 
 # ---------------------------------------------------------------------------
@@ -906,11 +571,8 @@ def main():
     root = f"{args.rclone_remote}:"
     parent = args.folder_name.strip("/")
 
-    wm = WatermarkTool(args.watermark, args.wm_width_percent, args.wm_height_percent,
-                       args.wm_method, args.wm_blur)
-    log(f"Watermark: {args.watermark.upper()}"
-        + (f" ({args.wm_method}, blur {args.wm_blur:g})" if args.watermark != "off"
-           and args.wm_method == "blur" else ""))
+    log(f"Pipeline options -> crop: {args.crop} | blur_logo: {args.blur_logo}")
+    logos = init_logos(args.logo_path) if args.blur_logo else []
 
     # Set up the sheet first, so bad credentials fail before any scraping
     sheet = None
@@ -977,7 +639,13 @@ def main():
             local = DOWNLOAD_DIR / folder
             shutil.rmtree(local, ignore_errors=True)
             saved = download_images(new, local, gallery_url, args.download_concurrency)
-            saved = crop_images(saved, wm)
+
+            if args.crop:
+                saved = crop_images(saved)
+
+            if args.blur_logo:
+                saved = blur_logos(saved, logos)
+
             if len(saved) < len(new):
                 failures += 1
             if not saved:
