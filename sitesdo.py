@@ -740,7 +740,7 @@ def main():
         for url_index in range(listing_index, len(args.urls)):
             url = args.urls[url_index]
             start_offset = next_offset if url_index == listing_index else 0
-            prior = galleries if url_index == listing_index else []
+            prior = galleries
             log(f"=== Listing: {url} (resume offset {start_offset})")
 
             def checkpoint(found_galleries, following_offset, listing_complete):
