@@ -600,7 +600,7 @@ def pull_dedup_file(root: str, config: str):
 def record_urls(urls: list[str], root: str, config: str) -> bool:
     existing = {line.strip() for line in DEDUP_LOCAL_PATH.read_text().splitlines() if line.strip()}
     existing.update(urls)
-    DEDUP_LOCAL_PATH.write_text("".join(u + "\\n" for u in sorted(existing)))
+    DEDUP_LOCAL_PATH.write_text("".join(u + "\n" for u in sorted(existing)))
     result = rclone(config, "copyto", str(DEDUP_LOCAL_PATH), f"{root}{DEDUP_FILENAME}")
     if result.returncode != 0:
         log(f"  Failed to update {DEDUP_FILENAME}: {result.stderr.strip()[-500:]}")
@@ -625,7 +625,7 @@ def pull_gallery_history(root: str, config: str) -> set[str]:
 def record_gallery_url(gallery_url: str, history: set[str], root: str, config: str) -> bool:
     """Persist a gallery only after all its remaining images and Sheet rows succeeded."""
     history.add(gallery_url)
-    GALLERY_HISTORY_LOCAL_PATH.write_text("".join(u + "\\n" for u in sorted(history)))
+    GALLERY_HISTORY_LOCAL_PATH.write_text("".join(u + "\n" for u in sorted(history)))
     result = rclone(config, "copyto", str(GALLERY_HISTORY_LOCAL_PATH), f"{root}{GALLERY_HISTORY_FILENAME}")
     if result.returncode != 0:
         log(f"  Failed to update {GALLERY_HISTORY_FILENAME}: {result.stderr.strip()[-500:]}")
@@ -684,7 +684,7 @@ class Sheet:
             values = self.api.values().get(
                 spreadsheetId=self.id, range=f"{self.ref}!C2:C"
             ).execute().get("values", [])
-            return {str(row[0]).strip().casefold() for row in values if row and str(row[0]).strip()}
+            return {str(row[0]).strip().replace("\\\\", "/").rstrip("/").split("/")[-1].casefold() for row in values if row and str(row[0]).strip()}
         except Exception as e:
             # Do not silently disable legacy duplicate protection.
             sys.exit(f"ERROR: cannot read existing Sheet folders for duplicate protection: {e}")
