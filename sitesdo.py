@@ -441,7 +441,9 @@ def ajax_pagination(page, template_url: str, seen_links: set, galleries: list) -
             break
         total_added += added
         offset += step
-        time.sleep(random.uniform(0.8, 1.8))
+        # The endpoint is a lightweight, sequential offset API. A short
+        # pause is sufficient and avoids adding ~30-40 seconds per 500 albums.
+        time.sleep(random.uniform(0.15, 0.35))
     return total_added
 
 
@@ -510,9 +512,12 @@ def find_galleries(page, url: str, max_idle: int) -> list[tuple[str, str]]:
                 log("  This is already a gallery page.")
                 return [(url, "")]
 
+            # Listing pagination is handled by the detected AJAX offset
+            # endpoint below. Only scroll briefly to trigger its first request;
+            # do not spend up to 8 seconds on every idle scroll round.
             items = scroll_collect(page, ITEM_SELECTOR, LISTING_JS,
-                                   lambda i: i.get("href"), max_idle,
-                                   max_wait_ms=8000, verbose=True)
+                                   lambda i: i.get("href"), min(max_idle, 3),
+                                   max_wait_ms=1200, verbose=True)
             added = 0
             for item in items:
                 href = (item.get("href") or "").strip()
