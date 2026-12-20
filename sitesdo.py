@@ -342,47 +342,154 @@ def find_next_url(page) -> str | None:
     return None
 
 
+DEBUG_JS = """
+() => {
+  const out = {};
+  out.docHeight = document.documentElement.scrollHeight;
+  out.winHeight = window.innerHeight;
+  out.scrollY = Math.round(window.scrollY);
+  out.items = document.querySelectorAll('.item-post').length;
+  out.links = [...document.querySelectorAll('a[href]')]
+    .filter(a => /page|paged|[?&]p=|offset|more|next|older/i.test(
+        (a.getAttribute('href') || '') + ' ' + a.textContent))
+    .slice(0, 15)
+    .map(a => (a.textContent || '').trim().slice(0, 40) + ' -> ' + a.getAttribute('href'));
+  out.buttons = [...document.querySelectorAll('button, [role=button], .btn')]
+    .slice(0, 15)
+    .map(b => (b.textContent || '').trim().slice(0, 40) + ' | class=' + b.className);
+  out.scrollers = [...document.querySelectorAll('*')]
+    .filter(e => {
+      const s = getComputedStyle(e);
+      return /(auto|scroll)/.test(s.overflowY) && e.scrollHeight > e.clientHeight + 50;
+    })
+    .slice(0, 5)
+    .map(e => e.tagName + '.' + e.className + ' ' + e.scrollHeight + '/' + e.clientHeight);
+  const all = document.querySelectorAll('.item-post');
+  const last = all.length ? all[all.length - 1] : null;
+  let tail = '';
+  let n = last ? last.nextElementSibling : null;
+  while (n && tail.length < 1500) { tail += n.outerHTML.slice(0, 500) + '\\n'; n = n.nextElementSibling; }
+  if (!tail && last && last.parentElement) {
+    let p = last.parentElement.nextElementSibling;
+    while (p && tail.length < 1500) { tail += p.outerHTML.slice(0, 500) + '\\n'; p = p.nextElementSibling; }
+  }
+  out.tail = tail;
+  return out;
+}
+"""
+
+
+def dump_listing_debug(page, ajax_urls: list):
+    """Print what the page offers for loading more posts (helps diagnose stalls)."""
+    try:
+        d = page.evaluate(DEBUG_JS)
+    except Exception as e:
+        log(f"  [debug] could not inspect page: {e}")
+        return
+    log(f"  [debug] doc height {d['docHeight']} | window {d['winHeight']} | "
+        f"scrollY {d['scrollY']} | .item-post count {d['items']}")
+    log(f"  [debug] pagination-like links: {d['links'] or 'none'}")
+    log(f"  [debug] buttons: {d['buttons'] or 'none'}")
+    log(f"  [debug] inner scroll containers: {d['scrollers'] or 'none'}")
+    log(f"  [debug] AJAX/fetch requests seen: {ajax_urls[:15] or 'none'}")
+    log(f"  [debug] HTML right after last .item-post:\n{d['tail'] or '(nothing)'}")
+
+
+def probe_pagination(page, base_url: str, seen_links: set, galleries: list):
+    """Fallback: try /page/N/, ?page=N and ?paged=N when no next link exists."""
+    base = base_url.split("#")[0].split("?")[0].rstrip("/")
+    patterns = [base + "/page/{n}/", base + "/?page={n}", base + "/?paged={n}"]
+    for pattern in patterns:
+        total_added = 0
+        for n in range(2, MAX_LISTING_PAGES + 1):
+            u = pattern.format(n=n)
+            try:
+                open_page(page, u)
+                items = scroll_collect(page, ITEM_SELECTOR, LISTING_JS,
+                                       lambda i: i.get("href"), 3, max_wait_ms=3000)
+            except Exception as e:
+                log(f"  probe {u} failed: {e}")
+                break
+            added = 0
+            for item in items:
+                href = (item.get("href") or "").strip()
+                if not href or href.startswith(("#", "javascript:")):
+                    continue
+                full = urljoin(page.url, href)
+                if full not in seen_links:
+                    seen_links.add(full)
+                    galleries.append((full, item.get("title") or ""))
+                    added += 1
+            log(f"  probe {u}: {added} new gallery link(s) ({len(galleries)} total)")
+            if added == 0:
+                break
+            total_added += added
+        if total_added:
+            log(f"  URL pattern '{pattern}' works - stopped after last page.")
+            return
+
+
 def find_galleries(page, url: str, max_idle: int) -> list[tuple[str, str]]:
     """Return [(gallery_url, title)] for one input URL, following pagination."""
     galleries = []
     seen_pages = set()
     seen_links = set()
     current = url
+    followed_next = False
+    ajax_urls = []
 
-    for page_no in range(1, MAX_LISTING_PAGES + 1):
-        if current in seen_pages:
-            break
-        seen_pages.add(current)
+    def on_response(resp):
+        try:
+            if resp.request.resource_type in ("xhr", "fetch"):
+                ajax_urls.append(f"{resp.status} {resp.url}")
+        except Exception:
+            pass
 
-        open_page(page, current)
-        if page_no == 1 and page.query_selector(GALLERY_SELECTOR):
-            log("  This is already a gallery page.")
-            return [(url, "")]
+    page.on("response", on_response)
+    try:
+        for page_no in range(1, MAX_LISTING_PAGES + 1):
+            if current in seen_pages:
+                break
+            seen_pages.add(current)
 
-        items = scroll_collect(page, ITEM_SELECTOR, LISTING_JS,
-                               lambda i: i.get("href"), max_idle,
-                               max_wait_ms=8000, verbose=True)
-        added = 0
-        for item in items:
-            href = (item.get("href") or "").strip()
-            if not href or href.startswith(("#", "javascript:")):
-                continue
-            full = urljoin(page.url, href)
-            if full not in seen_links:
-                seen_links.add(full)
-                galleries.append((full, item.get("title") or ""))
-                added += 1
+            open_page(page, current)
+            if page_no == 1 and page.query_selector(GALLERY_SELECTOR):
+                log("  This is already a gallery page.")
+                return [(url, "")]
 
-        log(f"  Listing page {page_no}: {added} new gallery link(s) "
-            f"({len(galleries)} total)")
-        if added == 0:
-            break
+            items = scroll_collect(page, ITEM_SELECTOR, LISTING_JS,
+                                   lambda i: i.get("href"), max_idle,
+                                   max_wait_ms=8000, verbose=True)
+            added = 0
+            for item in items:
+                href = (item.get("href") or "").strip()
+                if not href or href.startswith(("#", "javascript:")):
+                    continue
+                full = urljoin(page.url, href)
+                if full not in seen_links:
+                    seen_links.add(full)
+                    galleries.append((full, item.get("title") or ""))
+                    added += 1
 
-        nxt = find_next_url(page)
-        if not nxt:
-            log("  No 'next page' link found - end of listing.")
-            break
-        current = nxt
+            log(f"  Listing page {page_no}: {added} new gallery link(s) "
+                f"({len(galleries)} total)")
+            if added == 0:
+                break
+
+            nxt = find_next_url(page)
+            if not nxt:
+                log("  No 'next page' link found - end of scrolling.")
+                if page_no == 1:
+                    dump_listing_debug(page, ajax_urls)
+                break
+            followed_next = True
+            current = nxt
+    finally:
+        page.remove_listener("response", on_response)
+
+    if galleries and not followed_next:
+        log("  Trying URL patterns (/page/N/, ?page=N, ?paged=N) as a fallback...")
+        probe_pagination(page, url, seen_links, galleries)
 
     return galleries
 
