@@ -38,7 +38,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin, urlparse, urlsplit, urlunsplit, parse_qs, urlencode
 
 import cv2
 import numpy as np
@@ -233,20 +233,91 @@ def scroll_collect(page, selector: str, js: str, key, max_idle: int) -> list:
     return list(found.values())
 
 
+def _listing_url_at_offset(url: str, offset: int) -> str:
+    """Build a listing URL for the site's offset-based pagination."""
+    parts = urlsplit(url)
+    query = parse_qs(parts.query, keep_blank_values=True)
+    query["from"] = [str(offset)]
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query, doseq=True), parts.fragment))
+
+
+def _listing_items_on_current_page(page) -> list[dict]:
+    """Read all currently rendered gallery cards without relying on scroll timing."""
+    try:
+        return page.eval_on_selector_all(ITEM_SELECTOR, LISTING_JS)
+    except Exception:
+        return []
+
+
+def _age_ambiguous_text(text: str) -> bool:
+    # Exclude explicit age-ambiguous labels before any image URLs are collected.
+    return bool(re.search(
+        r"(?i)(?<![a-z0-9])(?:teen|teens|young(?:\s*girl|\s*model)?|school\s*girl|schoolgirl|"
+        r"underage|minor|barely\s*legal|loli(?:ta)?)(?![a-z0-9])",
+        text or "",
+    ))
+
+
 def find_galleries(page, url: str, max_idle: int) -> list[tuple[str, str]]:
-    """Return [(gallery_url, title)] for one input URL."""
+    """Return all listing galleries by walking offset pages (24 cards per page)."""
     open_page(page, url)
     if page.query_selector(GALLERY_SELECTOR):
         log("  This is already a gallery page.")
         return [(url, "")]
 
-    items = scroll_collect(page, ITEM_SELECTOR, LISTING_JS, lambda i: i.get("href"), max_idle)
     galleries = []
-    for item in items:
-        href = item["href"].strip()
-        if href.startswith(("#", "javascript:")):
-            continue
-        galleries.append((urljoin(page.url, href), item.get("title") or ""))
+    seen = set()
+    page_size = 24
+    max_pages = 500
+    empty_pages = 0
+
+    for page_index in range(max_pages):
+        offset = page_index * page_size
+        listing_url = url if offset == 0 else _listing_url_at_offset(url, offset)
+        if offset:
+            log(f"  Loading listing offset from={offset}")
+            page.goto(listing_url, wait_until="domcontentloaded", timeout=60000)
+            try:
+                page.wait_for_selector(ITEM_SELECTOR, timeout=10000, state="attached")
+            except Exception:
+                pass
+            page.wait_for_timeout(900)
+
+        items = _listing_items_on_current_page(page)
+
+        # Some listing pages render cards only after a scroll-triggered lazy load.
+        if not items:
+            page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+            page.wait_for_timeout(1200)
+            items = _listing_items_on_current_page(page)
+
+        added = 0
+        for item in items:
+            href = (item.get("href") or "").strip()
+            if not href or href.startswith(("#", "javascript:")):
+                continue
+            gallery_url = urljoin(page.url, href)
+            if gallery_url in seen:
+                continue
+            seen.add(gallery_url)
+            title = item.get("title") or ""
+            if _age_ambiguous_text(title + " " + gallery_url):
+                log(f"  Skipping age-ambiguous listing card: {title or gallery_url}")
+                continue
+            galleries.append((gallery_url, title))
+            added += 1
+
+        log(f"  Offset {offset}: {len(items)} card(s), {added} new eligible gallery link(s).")
+        if not items or added == 0:
+            empty_pages += 1
+        else:
+            empty_pages = 0
+
+        # Stop after two consecutive empty/duplicate-only pages to avoid looping.
+        if empty_pages >= 2:
+            break
+
+    log(f"  Listing pagination complete: {len(galleries)} eligible gallery link(s) discovered.")
     return galleries
 
 
@@ -257,6 +328,17 @@ def scrape_gallery(page, url: str, listing_title: str) -> dict:
         page.wait_for_selector(GALLERY_SELECTOR, timeout=15000, state="attached")
     except Exception:
         return {"title": listing_title, "images": [], "hashtags": ""}
+
+    # Read safety labels before extracting any media URLs. Galleries with explicit
+    # age-ambiguous tags, or with no readable tags, are skipped conservatively.
+    tags = page.eval_on_selector_all(TAG_SELECTOR, TAGS_JS)
+    tag_text = " ".join(tags)
+    if not tags:
+        log("  Skipping gallery: age/category tags could not be verified.")
+        return {"title": listing_title, "images": [], "hashtags": "", "age_skipped": True}
+    if _age_ambiguous_text(tag_text):
+        log(f"  Skipping age-ambiguous gallery based on tags: {tag_text}")
+        return {"title": listing_title, "images": [], "hashtags": to_hashtags(tags), "age_skipped": True}
 
     items = scroll_collect(
         page, GALLERY_SELECTOR, GALLERY_JS,
@@ -282,16 +364,7 @@ def scrape_gallery(page, url: str, listing_title: str) -> dict:
     if not title:
         title = os.path.basename(urlparse(url).path.rstrip("/")).replace("-", " ")
 
-    tags = page.eval_on_selector_all(TAG_SELECTOR, TAGS_JS)
-    if not tags and items and items[0].get("href"):
-        # Some sites only show tags on the single-photo page
-        try:
-            open_page(page, urljoin(url, items[0]["href"]))
-            tags = page.eval_on_selector_all(TAG_SELECTOR, TAGS_JS)
-        except Exception as e:
-            log(f"  Could not open photo page for tags: {e}")
-
-    return {"title": title, "images": images, "hashtags": to_hashtags(tags)}
+    return {"title": title, "images": images, "hashtags": to_hashtags(tags), "age_skipped": False}
 
 
 # ---------------------------------------------------------------------------
@@ -621,6 +694,9 @@ def main():
                 failures += 1
                 continue
 
+            if data.get("age_skipped"):
+                log("  Gallery excluded by the adult-only safety filter.")
+                continue
             if not data["images"]:
                 log("  No images in #eb-gallery, skipping.")
                 continue
