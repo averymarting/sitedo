@@ -395,6 +395,54 @@ def dump_listing_debug(page, ajax_urls: list):
     log(f"  [debug] HTML right after last .item-post:\n{d['tail'] or '(nothing)'}")
 
 
+AJAX_FETCH_JS = (
+    "async ([u, sel]) => {"
+    "  const r = await fetch(u, {credentials: 'include', "
+    "headers: {'X-Requested-With': 'XMLHttpRequest'}});"
+    "  const text = await r.text();"
+    "  const doc = new DOMParser().parseFromString(text, 'text/html');"
+    "  const els = [...doc.querySelectorAll(sel)];"
+    "  const map = " + LISTING_JS.strip() + ";"
+    "  return {status: r.status, items: map(els)};"
+    "}"
+)
+
+
+def ajax_pagination(page, template_url: str, seen_links: set, galleries: list) -> int:
+    """Walk the site's own 'load more' endpoint, e.g. ...?more=1&from=24, from=48 ..."""
+    m = re.search(r"from=(\d+)", template_url)
+    if not m:
+        return 0
+    step = int(m.group(1)) or 24
+    total_added = 0
+    offset = step
+    for _ in range(MAX_LISTING_PAGES):
+        u = re.sub(r"from=\d+", f"from={offset}", template_url)
+        try:
+            res = page.evaluate(AJAX_FETCH_JS, [u, ITEM_SELECTOR])
+        except Exception as e:
+            log(f"  ajax {u} failed: {e}")
+            break
+        added = 0
+        for item in res.get("items", []):
+            href = (item.get("href") or "").strip()
+            if not href or href.startswith(("#", "javascript:")):
+                continue
+            full = urljoin(page.url, href)
+            if full not in seen_links:
+                seen_links.add(full)
+                galleries.append((full, item.get("title") or ""))
+                added += 1
+        log(f"  ajax from={offset} (HTTP {res.get('status')}): {added} new gallery "
+            f"link(s) ({len(galleries)} total)")
+        if added == 0:
+            break
+        total_added += added
+        offset += step
+        time.sleep(random.uniform(0.8, 1.8))
+    return total_added
+
+
 def probe_pagination(page, base_url: str, seen_links: set, galleries: list):
     """Fallback: try /page/N/, ?page=N and ?paged=N when no next link exists."""
     base = base_url.split("#")[0].split("?")[0].rstrip("/")
@@ -406,7 +454,7 @@ def probe_pagination(page, base_url: str, seen_links: set, galleries: list):
             try:
                 open_page(page, u)
                 items = scroll_collect(page, ITEM_SELECTOR, LISTING_JS,
-                                       lambda i: i.get("href"), 3, max_wait_ms=3000)
+                                       lambda i: i.get("href"), 1, max_wait_ms=1500)
             except Exception as e:
                 log(f"  probe {u} failed: {e}")
                 break
@@ -437,11 +485,14 @@ def find_galleries(page, url: str, max_idle: int) -> list[tuple[str, str]]:
     current = url
     followed_next = False
     ajax_urls = []
+    ajax_more = []  # site's own "load more" endpoints seen while scrolling
 
     def on_response(resp):
         try:
             if resp.request.resource_type in ("xhr", "fetch"):
                 ajax_urls.append(f"{resp.status} {resp.url}")
+                if "more=1" in resp.url and re.search(r"from=\d+", resp.url):
+                    ajax_more.append(resp.url)
         except Exception:
             pass
 
@@ -488,8 +539,17 @@ def find_galleries(page, url: str, max_idle: int) -> list[tuple[str, str]]:
         page.remove_listener("response", on_response)
 
     if galleries and not followed_next:
-        log("  Trying URL patterns (/page/N/, ?page=N, ?paged=N) as a fallback...")
-        probe_pagination(page, url, seen_links, galleries)
+        got = 0
+        if ajax_more:
+            log(f"  Site loads more via: {ajax_more[0]}")
+            try:
+                open_page(page, url)
+                got = ajax_pagination(page, ajax_more[0], seen_links, galleries)
+            except Exception as e:
+                log(f"  ajax pagination failed: {e}")
+        if not got:
+            log("  Trying URL patterns (/page/N/, ?page=N, ?paged=N) as a fallback...")
+            probe_pagination(page, url, seen_links, galleries)
 
     return galleries
 
