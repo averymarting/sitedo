@@ -3,8 +3,7 @@
 sitesdo.py
 
 1. Opens each listing page, auto-scrolls, and collects the gallery LINK and
-   title from every ".item-post" element. Follows "next page" links so ALL
-   pages of a listing are scraped, not just the first.
+   title from every ".item-post" element.
 2. Opens each gallery and collects the full-size .jpg URLs (data-full-src) from
    "#eb-gallery", plus the tags from ".block-tags".
 3. For each gallery: downloads ALL new images, optionally crops them, optionally
@@ -32,7 +31,6 @@ import argparse
 import datetime
 import os
 import re
-import random
 import shutil
 import subprocess
 import sys
@@ -60,23 +58,6 @@ DOWNLOAD_DIR = Path("downloaded_images")
 DEDUP_FILENAME = "urls_already_downloaded.txt"
 DEDUP_LOCAL_PATH = Path(DEDUP_FILENAME)
 GALLERY_IDLE_SCROLLS = 3
-
-# ---------------- LISTING PAGINATION ----------------
-NEXT_SELECTORS = [
-    'a[rel="next"]',
-    'link[rel="next"]',
-    '.pagination a.next',
-    '.pagination .next a',
-    '.pagination li.next a',
-    'li.next a',
-    'a.next',
-    'a.next-page',
-    'a:has-text("Next")',
-    'a:has-text("»")',
-    'a:has-text("›")',
-]
-MAX_LISTING_PAGES = 500
-# ----------------------------------------------------
 
 DEFAULT_SPREADSHEET_ID = "1OQns3xUPeTQslsw0FaD-a85DAM0Sc_L6BnaGDMqGPmY"
 SHEET_HEADER = ["File Name", "Caption", "Folder", "Hashtags"]
@@ -226,393 +207,61 @@ def to_hashtags(tags: list[str]) -> str:
 # Scraping
 # ---------------------------------------------------------------------------
 
-def open_page(page, url: str, settle_ms: int = 1500):
-    """Navigate and allow a short, caller-controlled settling period."""
+def open_page(page, url: str):
     page.goto(url, wait_until="domcontentloaded", timeout=60000)
-    if settle_ms:
-        page.wait_for_timeout(settle_ms)
+    page.wait_for_timeout(1500)
 
 
-LOAD_MORE_SELECTORS = [
-    'button:has-text("Load more")',
-    'a:has-text("Load more")',
-    'button:has-text("Show more")',
-    'a:has-text("Show more")',
-    '.load-more',
-    '#load-more',
-]
-
-
-def dom_count(page, selector: str) -> int:
-    try:
-        return page.eval_on_selector_all(selector, "els => els.length")
-    except Exception:
-        return 0
-
-
-def click_load_more(page) -> bool:
-    for sel in LOAD_MORE_SELECTORS:
-        try:
-            el = page.query_selector(sel)
-            if el and el.is_visible():
-                el.scroll_into_view_if_needed(timeout=2000)
-                page.wait_for_timeout(random.randint(300, 700))
-                el.click(timeout=3000)
-                return True
-        except Exception:
-            continue
-    return False
-
-
-def human_scroll(page):
-    """Scroll down in small, uneven wheel steps with pauses, like a person."""
-    for _ in range(random.randint(5, 9)):
-        page.mouse.wheel(0, random.randint(250, 550))
-        page.wait_for_timeout(random.randint(150, 400))
-    if random.random() < 0.25:  # occasionally scroll back up a little
-        page.mouse.wheel(0, -random.randint(120, 320))
-        page.wait_for_timeout(random.randint(250, 600))
-
-
-def scroll_collect(page, selector: str, js: str, key, max_idle: int,
-                   max_wait_ms: int = 8000, verbose: bool = False) -> list:
-    """Scroll slowly like a human until no new items appear for `max_idle` rounds.
-
-    After each scroll we wait up to `max_wait_ms` for the page to load a new
-    batch (the number of matching elements in the DOM must grow).
-    """
+def scroll_collect(page, selector: str, js: str, key, max_idle: int) -> list:
+    """Scroll until no new items appear for `max_idle` rounds."""
     found = {}
     idle = 0
-    rounds = 0
-    try:
-        page.mouse.move(random.randint(400, 800), random.randint(250, 500))
-    except Exception:
-        pass
-
     while idle < max_idle:
-        rounds += 1
         before = len(found)
         for item in page.eval_on_selector_all(selector, js):
             k = key(item)
             if k:
                 found.setdefault(k, item)
+        idle = idle + 1 if len(found) == before else 0
 
-        if len(found) > before:
-            idle = 0
-            if verbose:
-                log(f"    scroll round {rounds}: {len(found)} item(s) so far")
-        else:
-            idle += 1
-
-        count_before = dom_count(page, selector)
-        clicked = click_load_more(page)
-        human_scroll(page)
-        # Near the bottom? Jiggle up and down so lazy-load triggers fire.
-        if idle >= 2:
-            page.mouse.wheel(0, -random.randint(500, 900))
-            page.wait_for_timeout(random.randint(400, 800))
-            page.mouse.wheel(0, random.randint(1200, 2500))
-
-        # Wait (in small slices) for a new batch to appear in the DOM.
-        waited = 0
-        while waited < max_wait_ms:
-            page.wait_for_timeout(500)
-            waited += 500
-            if dom_count(page, selector) > count_before:
-                page.wait_for_timeout(random.randint(600, 1200))  # let it settle
-                break
-        if clicked:
-            page.wait_for_timeout(1000)
-
-    if verbose:
-        log(f"    scrolling finished after {rounds} round(s): {len(found)} item(s)")
+        page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+        try:
+            page.wait_for_load_state("networkidle", timeout=5000)
+        except Exception:
+            pass
+        page.wait_for_timeout(1000)
     return list(found.values())
 
 
-def find_next_url(page) -> str | None:
-    """Return the absolute URL of the 'next page' link, or None."""
-    for sel in NEXT_SELECTORS:
-        try:
-            el = page.query_selector(sel)
-        except Exception:
-            continue
-        if not el:
-            continue
-        href = (el.get_attribute("href") or "").strip()
-        if href and not href.startswith(("#", "javascript:")):
-            return urljoin(page.url, href)
-    return None
-
-
-DEBUG_JS = """
-() => {
-  const out = {};
-  out.docHeight = document.documentElement.scrollHeight;
-  out.winHeight = window.innerHeight;
-  out.scrollY = Math.round(window.scrollY);
-  out.items = document.querySelectorAll('.item-post').length;
-  out.links = [...document.querySelectorAll('a[href]')]
-    .filter(a => /page|paged|[?&]p=|offset|more|next|older/i.test(
-        (a.getAttribute('href') || '') + ' ' + a.textContent))
-    .slice(0, 15)
-    .map(a => (a.textContent || '').trim().slice(0, 40) + ' -> ' + a.getAttribute('href'));
-  out.buttons = [...document.querySelectorAll('button, [role=button], .btn')]
-    .slice(0, 15)
-    .map(b => (b.textContent || '').trim().slice(0, 40) + ' | class=' + b.className);
-  out.scrollers = [...document.querySelectorAll('*')]
-    .filter(e => {
-      const s = getComputedStyle(e);
-      return /(auto|scroll)/.test(s.overflowY) && e.scrollHeight > e.clientHeight + 50;
-    })
-    .slice(0, 5)
-    .map(e => e.tagName + '.' + e.className + ' ' + e.scrollHeight + '/' + e.clientHeight);
-  const all = document.querySelectorAll('.item-post');
-  const last = all.length ? all[all.length - 1] : null;
-  let tail = '';
-  let n = last ? last.nextElementSibling : null;
-  while (n && tail.length < 1500) { tail += n.outerHTML.slice(0, 500) + '\\n'; n = n.nextElementSibling; }
-  if (!tail && last && last.parentElement) {
-    let p = last.parentElement.nextElementSibling;
-    while (p && tail.length < 1500) { tail += p.outerHTML.slice(0, 500) + '\\n'; p = p.nextElementSibling; }
-  }
-  out.tail = tail;
-  return out;
-}
-"""
-
-
-def dump_listing_debug(page, ajax_urls: list):
-    """Print what the page offers for loading more posts (helps diagnose stalls)."""
-    try:
-        d = page.evaluate(DEBUG_JS)
-    except Exception as e:
-        log(f"  [debug] could not inspect page: {e}")
-        return
-    log(f"  [debug] doc height {d['docHeight']} | window {d['winHeight']} | "
-        f"scrollY {d['scrollY']} | .item-post count {d['items']}")
-    log(f"  [debug] pagination-like links: {d['links'] or 'none'}")
-    log(f"  [debug] buttons: {d['buttons'] or 'none'}")
-    log(f"  [debug] inner scroll containers: {d['scrollers'] or 'none'}")
-    log(f"  [debug] AJAX/fetch requests seen: {ajax_urls[:15] or 'none'}")
-    log(f"  [debug] HTML right after last .item-post:\n{d['tail'] or '(nothing)'}")
-
-
-AJAX_FETCH_JS = (
-    "async ([u, sel]) => {"
-    "  const r = await fetch(u, {credentials: 'include', "
-    "headers: {'X-Requested-With': 'XMLHttpRequest'}});"
-    "  const text = await r.text();"
-    "  const doc = new DOMParser().parseFromString(text, 'text/html');"
-    "  const els = [...doc.querySelectorAll(sel)];"
-    "  const map = " + LISTING_JS.strip() + ";"
-    "  return {status: r.status, items: map(els)};"
-    "}"
-)
-
-
-def ajax_pagination(page, template_url: str, seen_links: set, galleries: list) -> int:
-    """Walk the site's own 'load more' endpoint, e.g. ...?more=1&from=24, from=48 ..."""
-    m = re.search(r"from=(\d+)", template_url)
-    if not m:
-        return 0
-    step = int(m.group(1)) or 24
-    total_added = 0
-    offset = step
-    for _ in range(MAX_LISTING_PAGES):
-        u = re.sub(r"from=\d+", f"from={offset}", template_url)
-        try:
-            res = page.evaluate(AJAX_FETCH_JS, [u, ITEM_SELECTOR])
-        except Exception as e:
-            log(f"  ajax {u} failed: {e}")
-            break
-        added = 0
-        for item in res.get("items", []):
-            href = (item.get("href") or "").strip()
-            if not href or href.startswith(("#", "javascript:")):
-                continue
-            full = urljoin(page.url, href)
-            if full not in seen_links:
-                seen_links.add(full)
-                galleries.append((full, item.get("title") or ""))
-                added += 1
-        log(f"  ajax from={offset} (HTTP {res.get('status')}): {added} new gallery "
-            f"link(s) ({len(galleries)} total)")
-        if added == 0:
-            break
-        total_added += added
-        offset += step
-        # The endpoint is a lightweight, sequential offset API. A short
-        # pause is sufficient and avoids adding ~30-40 seconds per 500 albums.
-        time.sleep(random.uniform(0.15, 0.35))
-    return total_added
-
-
-def probe_pagination(page, base_url: str, seen_links: set, galleries: list):
-    """Fallback: try /page/N/, ?page=N and ?paged=N when no next link exists."""
-    base = base_url.split("#")[0].split("?")[0].rstrip("/")
-    patterns = [base + "/page/{n}/", base + "/?page={n}", base + "/?paged={n}"]
-    for pattern in patterns:
-        total_added = 0
-        for n in range(2, MAX_LISTING_PAGES + 1):
-            u = pattern.format(n=n)
-            try:
-                open_page(page, u)
-                items = scroll_collect(page, ITEM_SELECTOR, LISTING_JS,
-                                       lambda i: i.get("href"), 1, max_wait_ms=1500)
-            except Exception as e:
-                log(f"  probe {u} failed: {e}")
-                break
-            added = 0
-            for item in items:
-                href = (item.get("href") or "").strip()
-                if not href or href.startswith(("#", "javascript:")):
-                    continue
-                full = urljoin(page.url, href)
-                if full not in seen_links:
-                    seen_links.add(full)
-                    galleries.append((full, item.get("title") or ""))
-                    added += 1
-            log(f"  probe {u}: {added} new gallery link(s) ({len(galleries)} total)")
-            if added == 0:
-                break
-            total_added += added
-        if total_added:
-            log(f"  URL pattern '{pattern}' works - stopped after last page.")
-            return
-
-
 def find_galleries(page, url: str, max_idle: int) -> list[tuple[str, str]]:
-    """Return [(gallery_url, title)] for one input URL, following pagination."""
+    """Return [(gallery_url, title)] for one input URL."""
+    open_page(page, url)
+    if page.query_selector(GALLERY_SELECTOR):
+        log("  This is already a gallery page.")
+        return [(url, "")]
+
+    items = scroll_collect(page, ITEM_SELECTOR, LISTING_JS, lambda i: i.get("href"), max_idle)
     galleries = []
-    seen_pages = set()
-    seen_links = set()
-    current = url
-    followed_next = False
-    ajax_urls = []
-    ajax_more = []  # site's own "load more" endpoints seen while scrolling
-
-    def on_response(resp):
-        try:
-            if resp.request.resource_type in ("xhr", "fetch"):
-                ajax_urls.append(f"{resp.status} {resp.url}")
-                if "more=1" in resp.url and re.search(r"from=\d+", resp.url):
-                    ajax_more.append(resp.url)
-        except Exception:
-            pass
-
-    page.on("response", on_response)
-    try:
-        for page_no in range(1, MAX_LISTING_PAGES + 1):
-            if current in seen_pages:
-                break
-            seen_pages.add(current)
-
-            open_page(page, current)
-            if page_no == 1 and page.query_selector(GALLERY_SELECTOR):
-                log("  This is already a gallery page.")
-                return [(url, "")]
-
-            # Listing pagination is handled by the detected AJAX offset
-            # endpoint below. Only scroll briefly to trigger its first request;
-            # do not spend up to 8 seconds on every idle scroll round.
-            items = scroll_collect(page, ITEM_SELECTOR, LISTING_JS,
-                                   lambda i: i.get("href"), min(max_idle, 3),
-                                   max_wait_ms=1200, verbose=True)
-            added = 0
-            for item in items:
-                href = (item.get("href") or "").strip()
-                if not href or href.startswith(("#", "javascript:")):
-                    continue
-                full = urljoin(page.url, href)
-                if full not in seen_links:
-                    seen_links.add(full)
-                    galleries.append((full, item.get("title") or ""))
-                    added += 1
-
-            log(f"  Listing page {page_no}: {added} new gallery link(s) "
-                f"({len(galleries)} total)")
-            if added == 0:
-                break
-
-            nxt = find_next_url(page)
-            if not nxt:
-                log("  No 'next page' link found - end of scrolling.")
-                if page_no == 1:
-                    dump_listing_debug(page, ajax_urls)
-                break
-            followed_next = True
-            current = nxt
-    finally:
-        page.remove_listener("response", on_response)
-
-    # IMPORTANT: Some listings expose both ordinary "next page" links and
-    # an AJAX "load more" endpoint. The previous code only tried AJAX when
-    # no next link was followed, which left the scraper stuck at the first
-    # 24-card batch on mixed-pagination pages.
-    got = 0
-    if galleries and ajax_more:
-        # Use the earliest observed endpoint as the pagination template so
-        # offsets are not accidentally started from a later lazy-load request.
-        def ajax_offset(u):
-            m = re.search(r"[?&]from=(\d+)", u)
-            return int(m.group(1)) if m else 10**12
-        ajax_template = min(ajax_more, key=ajax_offset)
-        log(f"  Site AJAX pagination detected ({len(ajax_more)} request(s)); "
-            f"using template: {ajax_template}")
-        try:
-            open_page(page, url)
-            got = ajax_pagination(page, ajax_template, seen_links, galleries)
-        except Exception as e:
-            log(f"  ajax pagination failed: {e}")
-
-    # Only probe generic URL patterns if the site did not provide a working
-    # next-page or AJAX pagination mechanism.
-    if galleries and not got and not followed_next:
-        log("  Trying URL patterns (/page/N/, ?page=N, ?paged=N) as a fallback...")
-        probe_pagination(page, url, seen_links, galleries)
-
+    for item in items:
+        href = item["href"].strip()
+        if href.startswith(("#", "javascript:")):
+            continue
+        galleries.append((urljoin(page.url, href), item.get("title") or ""))
     return galleries
 
 
 def scrape_gallery(page, url: str, listing_title: str) -> dict:
-    """Return {title, images: [urls], hashtags} for one gallery.
-
-    Gallery pages use a fast, bounded lazy-load scroll. The listing scraper
-    keeps its slower interaction logic, but repeating human-style wheel events
-    on every one of hundreds of galleries added many unnecessary seconds.
-    """
-    open_page(page, url, settle_ms=250)
+    """Return {title, images: [urls], hashtags} for one gallery."""
+    open_page(page, url)
     try:
-        page.wait_for_selector(GALLERY_SELECTOR, timeout=8000, state="attached")
+        page.wait_for_selector(GALLERY_SELECTOR, timeout=15000, state="attached")
     except Exception:
         return {"title": listing_title, "images": [], "hashtags": ""}
 
-    found = {}
-    idle_rounds = 0
-    max_rounds = 18
-    for round_no in range(1, max_rounds + 1):
-        try:
-            current_items = page.eval_on_selector_all(GALLERY_SELECTOR, GALLERY_JS)
-        except Exception:
-            current_items = []
-        before = len(found)
-        for item in current_items:
-            key = item.get("full") or item.get("thumb") or item.get("href")
-            if key:
-                found.setdefault(key, item)
-        if len(found) > before:
-            idle_rounds = 0
-        else:
-            idle_rounds += 1
-
-        if idle_rounds >= 3:
-            break
-        # Trigger lazy-loaded thumbnails without random pauses or long waits.
-        page.evaluate("window.scrollBy(0, Math.max(500, window.innerHeight * 0.85))")
-        page.wait_for_timeout(250)
-
-    items = list(found.values())
-    log(f"  Gallery image scan: {len(items)} item(s), {round_no} scroll round(s)")
+    items = scroll_collect(
+        page, GALLERY_SELECTOR, GALLERY_JS,
+        lambda i: i.get("full") or i.get("thumb"), GALLERY_IDLE_SCROLLS,
+    )
 
     images = []
     for item in items:
@@ -633,15 +282,11 @@ def scrape_gallery(page, url: str, listing_title: str) -> dict:
     if not title:
         title = os.path.basename(urlparse(url).path.rstrip("/")).replace("-", " ")
 
-    try:
-        tags = page.eval_on_selector_all(TAG_SELECTOR, TAGS_JS)
-    except Exception:
-        tags = []
+    tags = page.eval_on_selector_all(TAG_SELECTOR, TAGS_JS)
     if not tags and items and items[0].get("href"):
-        # Avoid an extra navigation on every album; only use the photo-page
-        # fallback when tags are genuinely absent.
+        # Some sites only show tags on the single-photo page
         try:
-            open_page(page, urljoin(url, items[0]["href"]), settle_ms=150)
+            open_page(page, urljoin(url, items[0]["href"]))
             tags = page.eval_on_selector_all(TAG_SELECTOR, TAGS_JS)
         except Exception as e:
             log(f"  Could not open photo page for tags: {e}")
@@ -957,7 +602,7 @@ def main():
                 log(f"  FAILED to read listing: {e}")
                 failures += 1
                 continue
-            log(f"  {len(found)} gallery link(s) found in total.")
+            log(f"  {len(found)} gallery link(s) found.")
             for gallery_url, title in found:
                 if gallery_url not in seen_galleries:
                     seen_galleries.add(gallery_url)
