@@ -538,18 +538,31 @@ def find_galleries(page, url: str, max_idle: int) -> list[tuple[str, str]]:
     finally:
         page.remove_listener("response", on_response)
 
-    if galleries and not followed_next:
-        got = 0
-        if ajax_more:
-            log(f"  Site loads more via: {ajax_more[0]}")
-            try:
-                open_page(page, url)
-                got = ajax_pagination(page, ajax_more[0], seen_links, galleries)
-            except Exception as e:
-                log(f"  ajax pagination failed: {e}")
-        if not got:
-            log("  Trying URL patterns (/page/N/, ?page=N, ?paged=N) as a fallback...")
-            probe_pagination(page, url, seen_links, galleries)
+    # IMPORTANT: Some listings expose both ordinary "next page" links and
+    # an AJAX "load more" endpoint. The previous code only tried AJAX when
+    # no next link was followed, which left the scraper stuck at the first
+    # 24-card batch on mixed-pagination pages.
+    got = 0
+    if galleries and ajax_more:
+        # Use the earliest observed endpoint as the pagination template so
+        # offsets are not accidentally started from a later lazy-load request.
+        def ajax_offset(u):
+            m = re.search(r"[?&]from=(\\d+)", u)
+            return int(m.group(1)) if m else 10**12
+        ajax_template = min(ajax_more, key=ajax_offset)
+        log(f"  Site AJAX pagination detected ({len(ajax_more)} request(s)); "
+            f"using template: {ajax_template}")
+        try:
+            open_page(page, url)
+            got = ajax_pagination(page, ajax_template, seen_links, galleries)
+        except Exception as e:
+            log(f"  ajax pagination failed: {e}")
+
+    # Only probe generic URL patterns if the site did not provide a working
+    # next-page or AJAX pagination mechanism.
+    if galleries and not got and not followed_next:
+        log("  Trying URL patterns (/page/N/, ?page=N, ?paged=N) as a fallback...")
+        probe_pagination(page, url, seen_links, galleries)
 
     return galleries
 
