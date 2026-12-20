@@ -3,7 +3,8 @@
 sitesdo.py
 
 1. Opens each listing page, auto-scrolls, and collects the gallery LINK and
-   title from every ".item-post" element.
+   title from every ".item-post" element. Follows "next page" links so ALL
+   pages of a listing are scraped, not just the first.
 2. Opens each gallery and collects the full-size .jpg URLs (data-full-src) from
    "#eb-gallery", plus the tags from ".block-tags".
 3. For each gallery: downloads ALL new images, optionally crops them, optionally
@@ -58,6 +59,23 @@ DOWNLOAD_DIR = Path("downloaded_images")
 DEDUP_FILENAME = "urls_already_downloaded.txt"
 DEDUP_LOCAL_PATH = Path(DEDUP_FILENAME)
 GALLERY_IDLE_SCROLLS = 3
+
+# ---------------- LISTING PAGINATION ----------------
+NEXT_SELECTORS = [
+    'a[rel="next"]',
+    'link[rel="next"]',
+    '.pagination a.next',
+    '.pagination .next a',
+    '.pagination li.next a',
+    'li.next a',
+    'a.next',
+    'a.next-page',
+    'a:has-text("Next")',
+    'a:has-text("»")',
+    'a:has-text("›")',
+]
+MAX_LISTING_PAGES = 500
+# ----------------------------------------------------
 
 DEFAULT_SPREADSHEET_ID = "1OQns3xUPeTQslsw0FaD-a85DAM0Sc_L6BnaGDMqGPmY"
 SHEET_HEADER = ["File Name", "Caption", "Folder", "Hashtags"]
@@ -233,20 +251,62 @@ def scroll_collect(page, selector: str, js: str, key, max_idle: int) -> list:
     return list(found.values())
 
 
-def find_galleries(page, url: str, max_idle: int) -> list[tuple[str, str]]:
-    """Return [(gallery_url, title)] for one input URL."""
-    open_page(page, url)
-    if page.query_selector(GALLERY_SELECTOR):
-        log("  This is already a gallery page.")
-        return [(url, "")]
-
-    items = scroll_collect(page, ITEM_SELECTOR, LISTING_JS, lambda i: i.get("href"), max_idle)
-    galleries = []
-    for item in items:
-        href = item["href"].strip()
-        if href.startswith(("#", "javascript:")):
+def find_next_url(page) -> str | None:
+    """Return the absolute URL of the 'next page' link, or None."""
+    for sel in NEXT_SELECTORS:
+        try:
+            el = page.query_selector(sel)
+        except Exception:
             continue
-        galleries.append((urljoin(page.url, href), item.get("title") or ""))
+        if not el:
+            continue
+        href = (el.get_attribute("href") or "").strip()
+        if href and not href.startswith(("#", "javascript:")):
+            return urljoin(page.url, href)
+    return None
+
+
+def find_galleries(page, url: str, max_idle: int) -> list[tuple[str, str]]:
+    """Return [(gallery_url, title)] for one input URL, following pagination."""
+    galleries = []
+    seen_pages = set()
+    seen_links = set()
+    current = url
+
+    for page_no in range(1, MAX_LISTING_PAGES + 1):
+        if current in seen_pages:
+            break
+        seen_pages.add(current)
+
+        open_page(page, current)
+        if page_no == 1 and page.query_selector(GALLERY_SELECTOR):
+            log("  This is already a gallery page.")
+            return [(url, "")]
+
+        items = scroll_collect(page, ITEM_SELECTOR, LISTING_JS,
+                               lambda i: i.get("href"), max_idle)
+        added = 0
+        for item in items:
+            href = (item.get("href") or "").strip()
+            if not href or href.startswith(("#", "javascript:")):
+                continue
+            full = urljoin(page.url, href)
+            if full not in seen_links:
+                seen_links.add(full)
+                galleries.append((full, item.get("title") or ""))
+                added += 1
+
+        log(f"  Listing page {page_no}: {added} new gallery link(s) "
+            f"({len(galleries)} total)")
+        if added == 0:
+            break
+
+        nxt = find_next_url(page)
+        if not nxt:
+            log("  No 'next page' link found - end of listing.")
+            break
+        current = nxt
+
     return galleries
 
 
@@ -602,7 +662,7 @@ def main():
                 log(f"  FAILED to read listing: {e}")
                 failures += 1
                 continue
-            log(f"  {len(found)} gallery link(s) found.")
+            log(f"  {len(found)} gallery link(s) found in total.")
             for gallery_url, title in found:
                 if gallery_url not in seen_galleries:
                     seen_galleries.add(gallery_url)
