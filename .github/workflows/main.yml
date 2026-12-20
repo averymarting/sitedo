@@ -17,6 +17,11 @@ on:
         description: "Mega.nz folder path to save albums into"
         required: true
         type: string
+      age_filter_terms:
+        description: "Additional age/category words or phrases to exclude (comma-separated). Mandatory age-safety exclusions remain active."
+        required: false
+        default: ""
+        type: string
       crop_images:
         description: "Auto-crop borders from downloaded images"
         required: false
@@ -101,6 +106,7 @@ jobs:
         env:
           PAGE_URL: ${{ inputs.page_url }}
           MEGA_FOLDER_NAME: ${{ inputs.mega_folder_name }}
+          AGE_FILTER_TERMS: ${{ inputs.age_filter_terms }}
           CROP_IMAGES: ${{ inputs.crop_images }}
           BLUR_LOGO: ${{ inputs.blur_logo }}
           LOGO_PATH: ${{ inputs.logo_path }}
