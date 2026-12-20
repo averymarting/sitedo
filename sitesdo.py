@@ -226,9 +226,11 @@ def to_hashtags(tags: list[str]) -> str:
 # Scraping
 # ---------------------------------------------------------------------------
 
-def open_page(page, url: str):
+def open_page(page, url: str, settle_ms: int = 1500):
+    """Navigate and allow a short, caller-controlled settling period."""
     page.goto(url, wait_until="domcontentloaded", timeout=60000)
-    page.wait_for_timeout(1500)
+    if settle_ms:
+        page.wait_for_timeout(settle_ms)
 
 
 LOAD_MORE_SELECTORS = [
@@ -568,18 +570,44 @@ def find_galleries(page, url: str, max_idle: int) -> list[tuple[str, str]]:
 
 
 def scrape_gallery(page, url: str, listing_title: str) -> dict:
-    """Return {title, images: [urls], hashtags} for one gallery."""
-    open_page(page, url)
+    """Return {title, images: [urls], hashtags} for one gallery.
+
+    Gallery pages use a fast, bounded lazy-load scroll. The listing scraper
+    keeps its slower interaction logic, but repeating human-style wheel events
+    on every one of hundreds of galleries added many unnecessary seconds.
+    """
+    open_page(page, url, settle_ms=250)
     try:
-        page.wait_for_selector(GALLERY_SELECTOR, timeout=15000, state="attached")
+        page.wait_for_selector(GALLERY_SELECTOR, timeout=8000, state="attached")
     except Exception:
         return {"title": listing_title, "images": [], "hashtags": ""}
 
-    items = scroll_collect(
-        page, GALLERY_SELECTOR, GALLERY_JS,
-        lambda i: i.get("full") or i.get("thumb"), GALLERY_IDLE_SCROLLS,
-        max_wait_ms=2500,
-    )
+    found = {}
+    idle_rounds = 0
+    max_rounds = 18
+    for round_no in range(1, max_rounds + 1):
+        try:
+            current_items = page.eval_on_selector_all(GALLERY_SELECTOR, GALLERY_JS)
+        except Exception:
+            current_items = []
+        before = len(found)
+        for item in current_items:
+            key = item.get("full") or item.get("thumb") or item.get("href")
+            if key:
+                found.setdefault(key, item)
+        if len(found) > before:
+            idle_rounds = 0
+        else:
+            idle_rounds += 1
+
+        if idle_rounds >= 3:
+            break
+        # Trigger lazy-loaded thumbnails without random pauses or long waits.
+        page.evaluate("window.scrollBy(0, Math.max(500, window.innerHeight * 0.85))")
+        page.wait_for_timeout(250)
+
+    items = list(found.values())
+    log(f"  Gallery image scan: {len(items)} item(s), {round_no} scroll round(s)")
 
     images = []
     for item in items:
@@ -600,11 +628,15 @@ def scrape_gallery(page, url: str, listing_title: str) -> dict:
     if not title:
         title = os.path.basename(urlparse(url).path.rstrip("/")).replace("-", " ")
 
-    tags = page.eval_on_selector_all(TAG_SELECTOR, TAGS_JS)
+    try:
+        tags = page.eval_on_selector_all(TAG_SELECTOR, TAGS_JS)
+    except Exception:
+        tags = []
     if not tags and items and items[0].get("href"):
-        # Some sites only show tags on the single-photo page
+        # Avoid an extra navigation on every album; only use the photo-page
+        # fallback when tags are genuinely absent.
         try:
-            open_page(page, urljoin(url, items[0]["href"]))
+            open_page(page, urljoin(url, items[0]["href"]), settle_ms=150)
             tags = page.eval_on_selector_all(TAG_SELECTOR, TAGS_JS)
         except Exception as e:
             log(f"  Could not open photo page for tags: {e}")
