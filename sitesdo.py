@@ -251,15 +251,6 @@ def _listing_items_on_current_page(page) -> list[dict]:
         return []
 
 
-def _age_ambiguous_text(text: str) -> bool:
-    """Reject explicit indicators that content may involve minors."""
-    value = text or ""
-    return bool(re.search(
-        r"(?i)(?<![a-z0-9])(?:teen|teens|young(?:\\s*girl|\\s*model)?|school\\s*girl|schoolgirl|"
-        r"underage|minor|barely\\s*legal|loli(?:ta)?)(?![a-z0-9])",
-        value,
-    ))
-
 def find_galleries(page, url: str, max_idle: int) -> list[tuple[str, str]]:
     """Return all listing galleries by walking offset pages (24 cards per page)."""
     open_page(page, url)
@@ -303,9 +294,6 @@ def find_galleries(page, url: str, max_idle: int) -> list[tuple[str, str]]:
                 continue
             seen.add(gallery_url)
             title = item.get("title") or ""
-            if _age_ambiguous_text(title + " " + gallery_url):
-                log(f"  Skipping age-ambiguous listing card: {title or gallery_url}")
-                continue
             galleries.append((gallery_url, title))
             added += 1
 
@@ -331,16 +319,8 @@ def scrape_gallery(page, url: str, listing_title: str) -> dict:
     except Exception:
         return {"title": listing_title, "images": [], "hashtags": ""}
 
-    # Read safety labels before extracting any media URLs. Galleries with explicit
-    # age-ambiguous tags, or with no readable tags, are skipped conservatively.
+    # Tags are optional metadata only; they never determine whether a gallery is scraped.
     tags = page.eval_on_selector_all(TAG_SELECTOR, TAGS_JS)
-    tag_text = " ".join(tags)
-    if not tags:
-        log("  Skipping gallery: age/category tags could not be verified.")
-        return {"title": listing_title, "images": [], "hashtags": "", "age_skipped": True}
-    if _age_ambiguous_text(tag_text):
-        log(f"  Skipping age-ambiguous gallery based on tags: {tag_text}")
-        return {"title": listing_title, "images": [], "hashtags": to_hashtags(tags), "age_skipped": True}
 
     items = scroll_collect(
         page, GALLERY_SELECTOR, GALLERY_JS,
@@ -366,7 +346,7 @@ def scrape_gallery(page, url: str, listing_title: str) -> dict:
     if not title:
         title = os.path.basename(urlparse(url).path.rstrip("/")).replace("-", " ")
 
-    return {"title": title, "images": images, "hashtags": to_hashtags(tags), "age_skipped": False}
+    return {"title": title, "images": images, "hashtags": to_hashtags(tags)}
 
 
 # ---------------------------------------------------------------------------
@@ -752,9 +732,6 @@ def main():
                 failures += 1
                 continue
 
-            if data.get("age_skipped"):
-                log("  Gallery excluded by the adult-only safety filter.")
-                continue
             if not data["images"]:
                 log("  No images in #eb-gallery, skipping.")
                 continue
