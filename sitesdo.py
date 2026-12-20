@@ -574,6 +574,13 @@ def save_resume_state(state: dict, root: str, config: str) -> None:
         raise RuntimeError(f"Could not save Mega resume checkpoint: {result.stderr.strip()[-500:]}")
 
 
+def clear_resume_state(root: str, config: str) -> None:
+    """Remove completed checkpoint so a later manual run starts a fresh listing scan."""
+    result = rclone(config, "deletefile", f"{root}{RESUME_FILENAME}")
+    if result.returncode != 0 and "not found" not in (result.stderr or "").lower():
+        log(f"  Could not clear completed resume checkpoint: {result.stderr.strip()[-300:]}")
+
+
 
 def pull_dedup_file(root: str, config: str):
     """Abort on errors, so a network blip can never wipe the history on Mega."""
@@ -863,6 +870,12 @@ def main():
             total += len(saved)
             albums_done += 1
             log(f"  Done: {len(saved)} image(s) -> {mega_path}")
+
+        # Keep the checkpoint if any gallery failed or an album cap stopped this run.
+        # Otherwise the next intentional run starts a fresh listing scan.
+        hit_album_limit = bool(args.max_albums and albums_done >= args.max_albums)
+        if failures == 0 and not hit_album_limit:
+            clear_resume_state(root, args.rclone_config)
 
         browser.close()
 
