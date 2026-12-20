@@ -547,7 +547,7 @@ def find_galleries(page, url: str, max_idle: int) -> list[tuple[str, str]]:
         # Use the earliest observed endpoint as the pagination template so
         # offsets are not accidentally started from a later lazy-load request.
         def ajax_offset(u):
-            m = re.search(r"[?&]from=(\\d+)", u)
+            m = re.search(r"[?&]from=(\d+)", u)
             return int(m.group(1)) if m else 10**12
         ajax_template = min(ajax_more, key=ajax_offset)
         log(f"  Site AJAX pagination detected ({len(ajax_more)} request(s)); "
