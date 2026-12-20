@@ -32,6 +32,7 @@ import argparse
 import datetime
 import os
 import re
+import random
 import shutil
 import subprocess
 import sys
@@ -230,24 +231,99 @@ def open_page(page, url: str):
     page.wait_for_timeout(1500)
 
 
-def scroll_collect(page, selector: str, js: str, key, max_idle: int) -> list:
-    """Scroll until no new items appear for `max_idle` rounds."""
+LOAD_MORE_SELECTORS = [
+    'button:has-text("Load more")',
+    'a:has-text("Load more")',
+    'button:has-text("Show more")',
+    'a:has-text("Show more")',
+    '.load-more',
+    '#load-more',
+]
+
+
+def dom_count(page, selector: str) -> int:
+    try:
+        return page.eval_on_selector_all(selector, "els => els.length")
+    except Exception:
+        return 0
+
+
+def click_load_more(page) -> bool:
+    for sel in LOAD_MORE_SELECTORS:
+        try:
+            el = page.query_selector(sel)
+            if el and el.is_visible():
+                el.scroll_into_view_if_needed(timeout=2000)
+                page.wait_for_timeout(random.randint(300, 700))
+                el.click(timeout=3000)
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def human_scroll(page):
+    """Scroll down in small, uneven wheel steps with pauses, like a person."""
+    for _ in range(random.randint(5, 9)):
+        page.mouse.wheel(0, random.randint(250, 550))
+        page.wait_for_timeout(random.randint(150, 400))
+    if random.random() < 0.25:  # occasionally scroll back up a little
+        page.mouse.wheel(0, -random.randint(120, 320))
+        page.wait_for_timeout(random.randint(250, 600))
+
+
+def scroll_collect(page, selector: str, js: str, key, max_idle: int,
+                   max_wait_ms: int = 8000, verbose: bool = False) -> list:
+    """Scroll slowly like a human until no new items appear for `max_idle` rounds.
+
+    After each scroll we wait up to `max_wait_ms` for the page to load a new
+    batch (the number of matching elements in the DOM must grow).
+    """
     found = {}
     idle = 0
+    rounds = 0
+    try:
+        page.mouse.move(random.randint(400, 800), random.randint(250, 500))
+    except Exception:
+        pass
+
     while idle < max_idle:
+        rounds += 1
         before = len(found)
         for item in page.eval_on_selector_all(selector, js):
             k = key(item)
             if k:
                 found.setdefault(k, item)
-        idle = idle + 1 if len(found) == before else 0
 
-        page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
-        try:
-            page.wait_for_load_state("networkidle", timeout=5000)
-        except Exception:
-            pass
-        page.wait_for_timeout(1000)
+        if len(found) > before:
+            idle = 0
+            if verbose:
+                log(f"    scroll round {rounds}: {len(found)} item(s) so far")
+        else:
+            idle += 1
+
+        count_before = dom_count(page, selector)
+        clicked = click_load_more(page)
+        human_scroll(page)
+        # Near the bottom? Jiggle up and down so lazy-load triggers fire.
+        if idle >= 2:
+            page.mouse.wheel(0, -random.randint(500, 900))
+            page.wait_for_timeout(random.randint(400, 800))
+            page.mouse.wheel(0, random.randint(1200, 2500))
+
+        # Wait (in small slices) for a new batch to appear in the DOM.
+        waited = 0
+        while waited < max_wait_ms:
+            page.wait_for_timeout(500)
+            waited += 500
+            if dom_count(page, selector) > count_before:
+                page.wait_for_timeout(random.randint(600, 1200))  # let it settle
+                break
+        if clicked:
+            page.wait_for_timeout(1000)
+
+    if verbose:
+        log(f"    scrolling finished after {rounds} round(s): {len(found)} item(s)")
     return list(found.values())
 
 
@@ -284,7 +360,8 @@ def find_galleries(page, url: str, max_idle: int) -> list[tuple[str, str]]:
             return [(url, "")]
 
         items = scroll_collect(page, ITEM_SELECTOR, LISTING_JS,
-                               lambda i: i.get("href"), max_idle)
+                               lambda i: i.get("href"), max_idle,
+                               max_wait_ms=8000, verbose=True)
         added = 0
         for item in items:
             href = (item.get("href") or "").strip()
@@ -321,6 +398,7 @@ def scrape_gallery(page, url: str, listing_title: str) -> dict:
     items = scroll_collect(
         page, GALLERY_SELECTOR, GALLERY_JS,
         lambda i: i.get("full") or i.get("thumb"), GALLERY_IDLE_SCROLLS,
+        max_wait_ms=2500,
     )
 
     images = []
