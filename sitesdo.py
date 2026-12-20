@@ -250,12 +250,38 @@ def _listing_items_on_current_page(page) -> list[dict]:
 
 
 def _age_ambiguous_text(text: str) -> bool:
-    # Exclude explicit age-ambiguous labels before any image URLs are collected.
-    return bool(re.search(
+    """
+    Always reject explicit age-ambiguous labels. Additional exclusion words or
+    phrases are supplied at workflow dispatch time through AGE_FILTER_TERMS
+    (comma- or newline-separated), so site-specific tags need not be edited
+    into this script.
+    """
+    value = text or ""
+
+    # Mandatory safety exclusions cannot be disabled through workflow inputs.
+    if re.search(
         r"(?i)(?<![a-z0-9])(?:teen|teens|young(?:\s*girl|\s*model)?|school\s*girl|schoolgirl|"
         r"underage|minor|barely\s*legal|loli(?:ta)?)(?![a-z0-9])",
-        text or "",
-    ))
+        value,
+    ):
+        return True
+
+    configured_terms = os.getenv("AGE_FILTER_TERMS", "")
+    terms = [
+        term.strip()
+        for term in re.split(r"[,\n;]+", configured_terms)
+        if term.strip()
+    ]
+    for term in terms:
+        # Match the supplied phrase as a phrase, not as a substring of a
+        # different word. Spaces in the phrase tolerate variable whitespace.
+        escaped = r"\s+".join(re.escape(part) for part in term.split())
+        if escaped and re.search(
+            rf"(?i)(?<![a-z0-9]){escaped}(?![a-z0-9])",
+            value,
+        ):
+            return True
+    return False
 
 
 def find_galleries(page, url: str, max_idle: int) -> list[tuple[str, str]]:
