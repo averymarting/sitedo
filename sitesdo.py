@@ -29,6 +29,7 @@ GOOGLE_APPLICATION_CREDENTIALS
 
 import argparse
 import datetime
+import json
 import os
 import re
 import shutil
@@ -251,24 +252,26 @@ def _listing_items_on_current_page(page) -> list[dict]:
         return []
 
 
-def find_galleries(page, url: str, max_idle: int) -> list[tuple[str, str]]:
-    """Return all listing galleries by walking offset pages (24 cards per page)."""
+def find_galleries(page, url: str, max_idle: int, start_offset: int = 0,
+                   prior_galleries: list | None = None, checkpoint=None) -> list[tuple[str, str]]:
+    """Resume listing pagination from the last saved offset, checkpointing each page."""
     open_page(page, url)
-    if page.query_selector(GALLERY_SELECTOR):
+    if start_offset == 0 and page.query_selector(GALLERY_SELECTOR):
         log("  This is already a gallery page.")
         return [(url, "")]
 
-    galleries = []
-    seen = set()
+    galleries = list(prior_galleries or [])
+    seen = {item[0] for item in galleries}
     page_size = 24
     max_pages = 500
     empty_pages = 0
+    first_page_index = start_offset // page_size
 
-    for page_index in range(max_pages):
+    for page_index in range(first_page_index, max_pages):
         offset = page_index * page_size
         listing_url = url if offset == 0 else _listing_url_at_offset(url, offset)
-        if offset:
-            log(f"  Loading listing offset from={offset}")
+        if offset or start_offset:
+            log(f"  Resuming/loading listing offset from={offset}")
             page.goto(listing_url, wait_until="domcontentloaded", timeout=60000)
             try:
                 page.wait_for_selector(ITEM_SELECTOR, timeout=10000, state="attached")
@@ -277,8 +280,6 @@ def find_galleries(page, url: str, max_idle: int) -> list[tuple[str, str]]:
             page.wait_for_timeout(900)
 
         items = _listing_items_on_current_page(page)
-
-        # Some listing pages render cards only after a scroll-triggered lazy load.
         if not items:
             page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
             page.wait_for_timeout(1200)
@@ -293,21 +294,23 @@ def find_galleries(page, url: str, max_idle: int) -> list[tuple[str, str]]:
             if gallery_url in seen:
                 continue
             seen.add(gallery_url)
-            title = item.get("title") or ""
-            galleries.append((gallery_url, title))
+            galleries.append((gallery_url, item.get("title") or ""))
             added += 1
 
-        log(f"  Offset {offset}: {len(items)} card(s), {added} new eligible gallery link(s).")
+        log(f"  Offset {offset}: {len(items)} card(s), {added} new gallery link(s).")
+        if checkpoint:
+            checkpoint(galleries, offset + page_size, False)
+
         if not items or added == 0:
             empty_pages += 1
         else:
             empty_pages = 0
-
-        # Stop after two consecutive empty/duplicate-only pages to avoid looping.
         if empty_pages >= 2:
             break
 
-    log(f"  Listing pagination complete: {len(galleries)} eligible gallery link(s) discovered.")
+    log(f"  Listing pagination complete: {len(galleries)} gallery link(s) discovered.")
+    if checkpoint:
+        checkpoint(galleries, 0, True)
     return galleries
 
 
@@ -537,6 +540,41 @@ def rclone(config: str, *args: str):
     return subprocess.run(["rclone", "--config", config, *args], capture_output=True, text=True)
 
 
+RESUME_FILENAME = "scrape_resume_state.json"
+RESUME_LOCAL_PATH = Path(RESUME_FILENAME)
+
+
+def pull_resume_state(root: str, config: str, input_urls: list[str]) -> dict:
+    """Restore listing offset and discovered gallery queue from Mega."""
+    listing = rclone(config, "lsf", root, "--files-only", "--max-depth", "1")
+    if listing.returncode != 0:
+        sys.exit(f"ERROR: cannot list Mega root for resume state: {listing.stderr.strip()[-500:]}")
+    if RESUME_FILENAME not in listing.stdout.splitlines():
+        return {"input_urls": input_urls, "listing_index": 0, "next_offset": 0, "galleries": []}
+    result = rclone(config, "copyto", f"{root}{RESUME_FILENAME}", str(RESUME_LOCAL_PATH))
+    if result.returncode != 0:
+        sys.exit(f"ERROR: cannot pull resume state: {result.stderr.strip()[-500:]}")
+    try:
+        state = json.loads(RESUME_LOCAL_PATH.read_text(encoding="utf-8"))
+    except Exception as exc:
+        sys.exit(f"ERROR: resume state is invalid; refusing to restart from the top: {exc}")
+    if state.get("input_urls") != input_urls:
+        log("Resume URLs changed; starting a separate scrape sequence for the new input URLs.")
+        return {"input_urls": input_urls, "listing_index": 0, "next_offset": 0, "galleries": []}
+    return state
+
+
+def save_resume_state(state: dict, root: str, config: str) -> None:
+    """Persist checkpoint after every listing page and listing completion."""
+    tmp = RESUME_LOCAL_PATH.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(RESUME_LOCAL_PATH)
+    result = rclone(config, "copyto", str(RESUME_LOCAL_PATH), f"{root}{RESUME_FILENAME}")
+    if result.returncode != 0:
+        raise RuntimeError(f"Could not save Mega resume checkpoint: {result.stderr.strip()[-500:]}")
+
+
+
 def pull_dedup_file(root: str, config: str):
     """Abort on errors, so a network blip can never wipe the history on Mega."""
     listing = rclone(config, "lsf", root, "--files-only", "--max-depth", "1")
@@ -693,16 +731,39 @@ def main():
         browser = p.chromium.launch(headless=True)
         page = browser.new_page(user_agent=USER_AGENT)
 
-        galleries = []
-        for url in args.urls:
-            log(f"=== Listing: {url}")
+        state = pull_resume_state(root, args.rclone_config, args.urls)
+        galleries = [tuple(item) for item in state.get("galleries", [])]
+        listing_index = int(state.get("listing_index", 0))
+        next_offset = int(state.get("next_offset", 0))
+        log(f"Resume checkpoint: listing {listing_index + 1}/{len(args.urls)}, offset {next_offset}, {len(galleries)} queued gallery link(s).")
+
+        for url_index in range(listing_index, len(args.urls)):
+            url = args.urls[url_index]
+            start_offset = next_offset if url_index == listing_index else 0
+            prior = galleries if url_index == listing_index else []
+            log(f"=== Listing: {url} (resume offset {start_offset})")
+
+            def checkpoint(found_galleries, following_offset, listing_complete):
+                nonlocal_state = {
+                    "input_urls": args.urls,
+                    "listing_index": url_index + 1 if listing_complete else url_index,
+                    "next_offset": 0 if listing_complete else following_offset,
+                    "galleries": [list(item) for item in found_galleries],
+                }
+                save_resume_state(nonlocal_state, root, args.rclone_config)
+
             try:
-                found = find_galleries(page, url, args.max_idle_scrolls)
+                found = find_galleries(
+                    page, url, args.max_idle_scrolls,
+                    start_offset=start_offset, prior_galleries=prior,
+                    checkpoint=checkpoint,
+                )
             except Exception as e:
-                log(f"  FAILED to read listing: {e}")
+                log(f"  FAILED to read listing; checkpoint retained for next run: {e}")
                 failures += 1
-                continue
-            log(f"  {len(found)} gallery link(s) found.")
+                break
+
+            log(f"  {len(found)} gallery link(s) found/resumed.")
             for gallery_url, title in found:
                 if gallery_url in processed_galleries:
                     log(f"  SKIP already-processed gallery (history): {gallery_url}")
@@ -710,14 +771,23 @@ def main():
                 if title and safe_name(title).casefold() in existing_folders:
                     log(f"  SKIP legacy gallery already present in Sheet/Mega: {title}")
                     processed_galleries.add(gallery_url)
-                    # Persist the migrated URL immediately so future runs can
-                    # skip it without consulting the Sheet title again.
                     if not record_gallery_url(gallery_url, processed_galleries, root, args.rclone_config):
                         failures += 1
-                    continue
-                if gallery_url not in seen_galleries:
-                    seen_galleries.add(gallery_url)
-                    galleries.append((gallery_url, title))
+
+            galleries = found
+            state = {
+                "input_urls": args.urls,
+                "listing_index": url_index + 1,
+                "next_offset": 0,
+                "galleries": [list(item) for item in galleries],
+            }
+            save_resume_state(state, root, args.rclone_config)
+
+        galleries = [
+            (gallery_url, title) for gallery_url, title in galleries
+            if gallery_url not in processed_galleries
+            and not (title and safe_name(title).casefold() in existing_folders)
+        ]
 
         for i, (gallery_url, listing_title) in enumerate(galleries, 1):
             if args.max_albums and albums_done >= args.max_albums:
