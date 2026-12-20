@@ -57,6 +57,8 @@ TAG_SELECTOR = ".block-tags .tags a"
 DOWNLOAD_DIR = Path("downloaded_images")
 DEDUP_FILENAME = "urls_already_downloaded.txt"
 DEDUP_LOCAL_PATH = Path(DEDUP_FILENAME)
+GALLERY_HISTORY_FILENAME = "galleries_already_processed.txt"
+GALLERY_HISTORY_LOCAL_PATH = Path(GALLERY_HISTORY_FILENAME)
 GALLERY_IDLE_SCROLLS = 3
 
 DEFAULT_SPREADSHEET_ID = "1OQns3xUPeTQslsw0FaD-a85DAM0Sc_L6BnaGDMqGPmY"
@@ -596,14 +598,40 @@ def pull_dedup_file(root: str, config: str):
 
 
 def record_urls(urls: list[str], root: str, config: str) -> bool:
-    text = DEDUP_LOCAL_PATH.read_text()
-    if text and not text.endswith("\n"):
-        text += "\n"
-    DEDUP_LOCAL_PATH.write_text(text + "".join(u + "\n" for u in urls))
+    existing = {line.strip() for line in DEDUP_LOCAL_PATH.read_text().splitlines() if line.strip()}
+    existing.update(urls)
+    DEDUP_LOCAL_PATH.write_text("".join(u + "\\n" for u in sorted(existing)))
     result = rclone(config, "copyto", str(DEDUP_LOCAL_PATH), f"{root}{DEDUP_FILENAME}")
     if result.returncode != 0:
         log(f"  Failed to update {DEDUP_FILENAME}: {result.stderr.strip()[-500:]}")
     return result.returncode == 0
+
+
+def pull_gallery_history(root: str, config: str) -> set[str]:
+    """Load completed gallery URLs from Mega; fail closed if history cannot be read."""
+    listing = rclone(config, "lsf", root, "--files-only", "--max-depth", "1")
+    if listing.returncode != 0:
+        sys.exit(f"ERROR: cannot list Mega root for gallery history: {listing.stderr.strip()[-500:]}")
+    if GALLERY_HISTORY_FILENAME not in listing.stdout.splitlines():
+        GALLERY_HISTORY_LOCAL_PATH.write_text("")
+        log("No gallery history file found yet; legacy Sheet folders will be used for first-run skipping.")
+        return set()
+    result = rclone(config, "copyto", f"{root}{GALLERY_HISTORY_FILENAME}", str(GALLERY_HISTORY_LOCAL_PATH))
+    if result.returncode != 0:
+        sys.exit(f"ERROR: cannot pull {GALLERY_HISTORY_FILENAME}: {result.stderr.strip()[-500:]}")
+    return {line.strip() for line in GALLERY_HISTORY_LOCAL_PATH.read_text().splitlines() if line.strip()}
+
+
+def record_gallery_url(gallery_url: str, history: set[str], root: str, config: str) -> bool:
+    """Persist a gallery only after all its remaining images and Sheet rows succeeded."""
+    history.add(gallery_url)
+    GALLERY_HISTORY_LOCAL_PATH.write_text("".join(u + "\\n" for u in sorted(history)))
+    result = rclone(config, "copyto", str(GALLERY_HISTORY_LOCAL_PATH), f"{root}{GALLERY_HISTORY_FILENAME}")
+    if result.returncode != 0:
+        log(f"  Failed to update {GALLERY_HISTORY_FILENAME}: {result.stderr.strip()[-500:]}")
+        history.discard(gallery_url)
+        return False
+    return True
 
 
 def upload_folder(local: Path, target: str, config: str, transfers: int) -> bool:
@@ -650,6 +678,17 @@ class Sheet:
                 valueInputOption="RAW", body={"values": [SHEET_HEADER]},
             ).execute()
 
+    def existing_folders(self) -> set[str]:
+        """Read folder names already logged by successful earlier uploads."""
+        try:
+            values = self.api.values().get(
+                spreadsheetId=self.id, range=f"{self.ref}!C2:C"
+            ).execute().get("values", [])
+            return {str(row[0]).strip().casefold() for row in values if row and str(row[0]).strip()}
+        except Exception as e:
+            # Do not silently disable legacy duplicate protection.
+            sys.exit(f"ERROR: cannot read existing Sheet folders for duplicate protection: {e}")
+
     def append(self, rows: list) -> bool:
         try:
             self.api.values().append(
@@ -681,6 +720,14 @@ def main():
     pull_dedup_file(root, args.rclone_config)
     done = {l.strip() for l in DEDUP_LOCAL_PATH.read_text().splitlines() if l.strip()}
     log(f"{len(done)} URL(s) already recorded as downloaded.")
+    processed_galleries = pull_gallery_history(root, args.rclone_config)
+    log(f"{len(processed_galleries)} gallery URL(s) already marked fully processed.")
+    # Backward-compatible migration: the Sheet's Folder column is written only
+    # after the corresponding Mega upload succeeds. This lets old completed
+    # galleries be skipped before opening them or extracting image URLs.
+    existing_folders = sheet.existing_folders() if sheet else set()
+    if existing_folders:
+        log(f"{len(existing_folders)} previously uploaded gallery folder(s) found in Google Sheet.")
 
     albums_done = 0
     seen_galleries = set()
@@ -703,6 +750,17 @@ def main():
                 continue
             log(f"  {len(found)} gallery link(s) found.")
             for gallery_url, title in found:
+                if gallery_url in processed_galleries:
+                    log(f"  SKIP already-processed gallery (history): {gallery_url}")
+                    continue
+                if title and safe_name(title).casefold() in existing_folders:
+                    log(f"  SKIP legacy gallery already present in Sheet/Mega: {title}")
+                    processed_galleries.add(gallery_url)
+                    # Persist the migrated URL immediately so future runs can
+                    # skip it without consulting the Sheet title again.
+                    if not record_gallery_url(gallery_url, processed_galleries, root, args.rclone_config):
+                        failures += 1
+                    continue
                 if gallery_url not in seen_galleries:
                     seen_galleries.add(gallery_url)
                     galleries.append((gallery_url, title))
@@ -731,6 +789,9 @@ def main():
             log(f"  '{data['title']}': {len(data['images'])} images, {len(new)} new. "
                 f"Tags: {data['hashtags'] or '(none found)'}")
             if not new:
+                log("  All gallery image URLs were already downloaded; marking gallery complete.")
+                if not record_gallery_url(gallery_url, processed_galleries, root, args.rclone_config):
+                    failures += 1
                 continue
 
             folder = safe_name(data["title"])
@@ -769,6 +830,13 @@ def main():
             done.update(urls)
             if not record_urls(urls, root, args.rclone_config):
                 failures += 1
+                continue
+            if len(saved) == len(new):
+                if not record_gallery_url(gallery_url, processed_galleries, root, args.rclone_config):
+                    failures += 1
+                    continue
+            else:
+                log("  Gallery not marked complete because one or more images failed.")
             shutil.rmtree(local, ignore_errors=True)
 
             total += len(saved)
